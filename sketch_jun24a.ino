@@ -424,7 +424,7 @@ void drawStatus(const char *status) {
 }
 
 void drawTextUTF8(int16_t x, int16_t y, uint16_t color, const char *text) {
-  u8g2Fonts.setFont(u8g2_font_wqy12_t_gb2312);
+  u8g2Fonts.setFont(u8g2_font_wqy12_t_chinese1);
   u8g2Fonts.setForegroundColor(color);
   u8g2Fonts.setBackgroundColor(ILI9341_BLACK);
   u8g2Fonts.drawUTF8(x, y, text);
