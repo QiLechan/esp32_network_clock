@@ -1,0 +1,161 @@
+#include "ClockAppInternal.h"
+
+class ProvisionServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) {
+    queueStatus("手机连接");
+  }
+
+  void onDisconnect(BLEServer *server) {
+    queueStatus("等手机");
+    server->getAdvertising()->start();
+  }
+};
+
+class WifiCredentialCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) {
+    String value = characteristic->getValue();
+    value.trim();
+
+    int separator = value.indexOf('|');
+    if (separator <= 0 || separator >= value.length() - 1) {
+      characteristic->setValue("ERR: write SSID|password");
+      queueStatus("格式错误");
+      return;
+    }
+
+    String ssid = value.substring(0, separator);
+    String password = value.substring(separator + 1);
+    ssid.trim();
+    password.trim();
+
+    if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 64) {
+      characteristic->setValue("ERR: too long");
+      queueStatus("信息过长");
+      return;
+    }
+
+    portENTER_CRITICAL(&statusMux);
+    strncpy(pendingSsid, ssid.c_str(), sizeof(pendingSsid) - 1);
+    pendingSsid[sizeof(pendingSsid) - 1] = '\0';
+    strncpy(pendingPassword, password.c_str(), sizeof(pendingPassword) - 1);
+    pendingPassword[sizeof(pendingPassword) - 1] = '\0';
+    pendingBleCredentials = true;
+    portEXIT_CRITICAL(&statusMux);
+
+    characteristic->setValue("OK: connecting");
+    queueStatus("收到WiFi");
+  }
+};
+
+void startProvisioning() {
+  if (provisioningStarted) {
+    return;
+  }
+
+  provisioningStarted = true;
+  drawStatus("配网中");
+
+  BLEDevice::init(PROV_SERVICE_NAME);
+
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new ProvisionServerCallbacks());
+
+  BLEService *service = server->createService(BLE_PROV_SERVICE_UUID);
+  BLECharacteristic *wifiCharacteristic = service->createCharacteristic(
+    BLE_PROV_WIFI_CHAR_UUID,
+    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE
+  );
+  wifiCharacteristic->setCallbacks(new WifiCredentialCallbacks());
+  wifiCharacteristic->setValue("Write SSID|password");
+  service->start();
+
+  BLEAdvertising *advertising = server->getAdvertising();
+  advertising->addServiceUUID(BLE_PROV_SERVICE_UUID);
+  advertising->setScanResponse(true);
+  advertising->start();
+
+  Serial.println();
+  Serial.println("Custom BLE provisioning started");
+  Serial.print("Service name: ");
+  Serial.println(PROV_SERVICE_NAME);
+  Serial.println("Use nRF Connect or LightBlue to write: SSID|password");
+}
+
+void processPendingBleCredentials() {
+  char ssid[33];
+  char password[65];
+  bool shouldConnect = false;
+
+  portENTER_CRITICAL(&statusMux);
+  if (pendingBleCredentials) {
+    strncpy(ssid, pendingSsid, sizeof(ssid) - 1);
+    ssid[sizeof(ssid) - 1] = '\0';
+    strncpy(password, pendingPassword, sizeof(password) - 1);
+    password[sizeof(password) - 1] = '\0';
+    pendingBleCredentials = false;
+    shouldConnect = true;
+  }
+  portEXIT_CRITICAL(&statusMux);
+
+  if (!shouldConnect) {
+    return;
+  }
+
+  preferences.begin("clock-wifi", false);
+  preferences.putString("ssid", ssid);
+  preferences.putString("password", password);
+  preferences.end();
+
+  timeConfigured = false;
+  clockState = WAITING_FOR_WIFI;
+  drawStatus("新WiFi");
+  Serial.print("Connecting to WiFi SSID: ");
+  Serial.println(ssid);
+
+  WiFi.disconnect(true, true);
+  delay(200);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+}
+
+void handleWifiEvent(arduino_event_t *event) {
+  switch (event->event_id) {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      queueStatus("WiFi已连");
+      Serial.println("WiFi connected");
+      break;
+
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      clockState = SYNCING_TIME;
+      queueStatus("同步中");
+      Serial.print("IP address: ");
+      Serial.println(WiFi.localIP());
+      break;
+
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      timeConfigured = false;
+      clockState = WAITING_FOR_WIFI;
+      queueStatus(provisioningStarted ? "配网中" : "WiFi断开");
+      Serial.println("WiFi disconnected");
+      break;
+
+    default:
+      break;
+  }
+}
+
+void clearSavedWifiAndProvision() {
+  preferences.begin("clock-wifi", false);
+  preferences.remove("ssid");
+  preferences.remove("password");
+  preferences.end();
+
+  timeConfigured = false;
+  clockState = WAITING_FOR_WIFI;
+  WiFi.disconnect(true, true);
+  delay(200);
+  WiFi.mode(WIFI_STA);
+  drawStatus("WiFi已清除");
+  startProvisioning();
+  drawSettingsInfoRows(true);
+}
