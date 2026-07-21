@@ -12,6 +12,7 @@
 #include <BLEDevice.h>
 #include <BLEUtils.h>
 #include <BLEServer.h>
+#include <BLE2902.h>
 
 #if __has_include(".env")
 #include ".env"
@@ -85,6 +86,9 @@ extern UiPage currentPage;
 extern bool timeConfigured;
 extern bool provisioningStarted;
 extern bool pendingBleCredentials;
+extern bool provisioningWifiAttemptActive;
+extern unsigned long provisioningWifiAttemptStartedAt;
+extern BLECharacteristic *provisioningWifiCharacteristic;
 extern unsigned long wifiConnectStartedAt;
 extern unsigned long lastClockDraw;
 extern unsigned long lastSyncCheck;
@@ -97,6 +101,8 @@ extern char lastStatusText[48];
 extern char pendingStatusText[48];
 extern char pendingSsid[33];
 extern char pendingPassword[65];
+extern char activeProvisionSsid[33];
+extern char activeProvisionPassword[65];
 extern volatile bool pendingStatus;
 extern portMUX_TYPE statusMux;
 
@@ -125,6 +131,7 @@ bool isTimeSynced();
 void startTimeSync();
 void startProvisioning();
 void processPendingBleCredentials();
+void notifyProvisionStatus(const char *status);
 void handleWifiEvent(arduino_event_t *event);
 void handleTouch();
 bool readTouchPoint(int16_t *screenX, int16_t *screenY);

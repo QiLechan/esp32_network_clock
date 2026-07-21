@@ -14,10 +14,9 @@ class ProvisionServerCallbacks : public BLEServerCallbacks {
 class WifiCredentialCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *characteristic) {
     String value = characteristic->getValue();
-    value.trim();
 
     int separator = value.indexOf('|');
-    if (separator <= 0 || separator >= value.length() - 1) {
+    if (separator <= 0) {
       characteristic->setValue("ERR: write SSID|password");
       queueStatus("格式错误");
       return;
@@ -25,9 +24,6 @@ class WifiCredentialCallbacks : public BLECharacteristicCallbacks {
 
     String ssid = value.substring(0, separator);
     String password = value.substring(separator + 1);
-    ssid.trim();
-    password.trim();
-
     if (ssid.length() == 0 || ssid.length() > 32 || password.length() > 64) {
       characteristic->setValue("ERR: too long");
       queueStatus("信息过长");
@@ -42,7 +38,7 @@ class WifiCredentialCallbacks : public BLECharacteristicCallbacks {
     pendingBleCredentials = true;
     portEXIT_CRITICAL(&statusMux);
 
-    characteristic->setValue("OK: connecting");
+    notifyProvisionStatus("WIFI_CONNECTING");
     queueStatus("收到WiFi");
   }
 };
@@ -63,10 +59,12 @@ void startProvisioning() {
   BLEService *service = server->createService(BLE_PROV_SERVICE_UUID);
   BLECharacteristic *wifiCharacteristic = service->createCharacteristic(
     BLE_PROV_WIFI_CHAR_UUID,
-    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE
+    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY
   );
+  wifiCharacteristic->addDescriptor(new BLE2902());
   wifiCharacteristic->setCallbacks(new WifiCredentialCallbacks());
   wifiCharacteristic->setValue("Write SSID|password");
+  provisioningWifiCharacteristic = wifiCharacteristic;
   service->start();
 
   BLEAdvertising *advertising = server->getAdvertising();
@@ -101,11 +99,6 @@ void processPendingBleCredentials() {
     return;
   }
 
-  preferences.begin("clock-wifi", false);
-  preferences.putString("ssid", ssid);
-  preferences.putString("password", password);
-  preferences.end();
-
   timeConfigured = false;
   clockState = WAITING_FOR_WIFI;
   drawStatus("新WiFi");
@@ -115,7 +108,21 @@ void processPendingBleCredentials() {
   WiFi.disconnect(true, true);
   delay(200);
   WiFi.mode(WIFI_STA);
+  strncpy(activeProvisionSsid, ssid, sizeof(activeProvisionSsid) - 1);
+  activeProvisionSsid[sizeof(activeProvisionSsid) - 1] = '\0';
+  strncpy(activeProvisionPassword, password, sizeof(activeProvisionPassword) - 1);
+  activeProvisionPassword[sizeof(activeProvisionPassword) - 1] = '\0';
+  provisioningWifiAttemptActive = true;
+  provisioningWifiAttemptStartedAt = millis();
   WiFi.begin(ssid, password);
+}
+
+void notifyProvisionStatus(const char *status) {
+  if (provisioningWifiCharacteristic == nullptr) {
+    return;
+  }
+  provisioningWifiCharacteristic->setValue(status);
+  provisioningWifiCharacteristic->notify();
 }
 
 void handleWifiEvent(arduino_event_t *event) {
@@ -126,6 +133,15 @@ void handleWifiEvent(arduino_event_t *event) {
       break;
 
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      if (provisioningWifiAttemptActive) {
+        provisioningWifiAttemptActive = false;
+        // Commit credentials only after the new network has proved usable.
+        preferences.begin("clock-wifi", false);
+        preferences.putString("ssid", activeProvisionSsid);
+        preferences.putString("password", activeProvisionPassword);
+        preferences.end();
+        notifyProvisionStatus("WIFI_CONNECTED");
+      }
       clockState = SYNCING_TIME;
       queueStatus("同步中");
       Serial.print("IP address: ");

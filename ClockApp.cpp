@@ -27,6 +27,9 @@ UiPage currentPage = PAGE_CLOCK;
 bool timeConfigured = false;
 bool provisioningStarted = false;
 bool pendingBleCredentials = false;
+bool provisioningWifiAttemptActive = false;
+unsigned long provisioningWifiAttemptStartedAt = 0;
+BLECharacteristic *provisioningWifiCharacteristic = nullptr;
 unsigned long wifiConnectStartedAt = 0;
 unsigned long lastClockDraw = 0;
 unsigned long lastSyncCheck = 0;
@@ -39,6 +42,8 @@ char lastStatusText[48] = "";
 char pendingStatusText[48] = "";
 char pendingSsid[33] = "";
 char pendingPassword[65] = "";
+char activeProvisionSsid[33] = "";
+char activeProvisionPassword[65] = "";
 volatile bool pendingStatus = false;
 portMUX_TYPE statusMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -67,19 +72,18 @@ void appSetup() {
   WiFi.onEvent(handleWifiEvent);
   WiFi.setAutoReconnect(true);
 
-  if (strlen(WIFI_SSID) > 0) {
+  preferences.begin("clock-wifi", true);
+  String savedSsid = preferences.getString("ssid", "");
+  String savedPassword = preferences.getString("password", "");
+  preferences.end();
+
+  if (savedSsid.length() > 0) {
+    // Always prefer the last network that successfully obtained an IP.
+    WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
+  } else if (strlen(WIFI_SSID) > 0) {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   } else {
-    preferences.begin("clock-wifi", true);
-    String savedSsid = preferences.getString("ssid", "");
-    String savedPassword = preferences.getString("password", "");
-    preferences.end();
-
-    if (savedSsid.length() > 0) {
-      WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
-    } else {
-      WiFi.begin();
-    }
+    WiFi.begin();
   }
 
   wifiConnectStartedAt = millis();
@@ -88,6 +92,12 @@ void appSetup() {
 void appLoop() {
   flushStatus();
   processPendingBleCredentials();
+
+  if (provisioningWifiAttemptActive && millis() - provisioningWifiAttemptStartedAt >= 20000) {
+    provisioningWifiAttemptActive = false;
+    notifyProvisionStatus("WIFI_FAILED");
+    queueStatus("WiFi连接失败");
+  }
 
   if (WiFi.status() != WL_CONNECTED && !provisioningStarted && millis() - wifiConnectStartedAt >= 8000) {
     startProvisioning();
