@@ -65,6 +65,9 @@ void appSetup() {
   touch.begin();
   touch.setRotation(1);
 
+  loadFeatureSettings();
+  loadSchedules();
+
   drawStaticLayout();
   drawStatus("联网中");
 
@@ -122,6 +125,10 @@ void appLoop() {
     lastClockDraw = millis();
     if (currentPage == PAGE_CLOCK) {
       drawClock(false);
+      updateScheduleState();
+      updateBrightness();
+      updateWeather();
+      drawFeaturePanels(false);
     }
   }
 
@@ -141,7 +148,7 @@ void startTimeSync() {
   lastSyncCheck = 0;
   drawStatus("同步中");
 
-  configTzTime(TZ_INFO, NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
+  configTzTime(deviceSettings.timezone, NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
   Serial.println("NTP time sync requested");
 }
 

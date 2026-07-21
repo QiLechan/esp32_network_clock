@@ -15,6 +15,16 @@ class WifiCredentialCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *characteristic) {
     String value = characteristic->getValue();
 
+    String featureResponse;
+    if (processFeatureCommand(value, featureResponse)) {
+      characteristic->setValue(featureResponse.c_str());
+      characteristic->notify();
+      queueStatus("设置已保存");
+      return;
+    }
+
+    if (value.startsWith("WIFI|")) value = value.substring(5);
+
     int separator = value.indexOf('|');
     if (separator <= 0) {
       characteristic->setValue("ERR: write SSID|password");

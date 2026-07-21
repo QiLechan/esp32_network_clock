@@ -29,11 +29,38 @@ void drawStaticLayout() {
 
   drawTextUTF8(8, 24, UI_FG, "当前时间");
   drawTextUTF8(8, footerY - 50, UI_FG, "日期");
-  drawTextUTF8(scheduleX + 22, 24, UI_FG, "日程");
+  drawTextUTF8(scheduleX + 22, 24, UI_FG, "信息");
   drawTextUTF8(scheduleX + 26, footerY + 23, UI_FG, "设置");
 
-  drawTextUTF8(scheduleX + 14, 62, ILI9341_DARKGREY, "暂无");
-  drawTextUTF8(scheduleX + 14, 82, ILI9341_DARKGREY, "日程");
+  drawFeaturePanels(true);
+}
+
+void drawFeaturePanels(bool force) {
+  static char oldWeather[32] = "";
+  static char oldSchedule[40] = "";
+  if (currentPage != PAGE_CLOCK) return;
+  if (!force && strcmp(oldWeather, weatherText) == 0 && strcmp(oldSchedule, nextScheduleText) == 0) return;
+  strncpy(oldWeather, weatherText, sizeof(oldWeather) - 1);
+  strncpy(oldSchedule, nextScheduleText, sizeof(oldSchedule) - 1);
+  int16_t x = tft.width() - 68;
+  tft.fillRect(x, 34, 66, 160, UI_BG);
+  String weather(weatherText);
+  int weatherSplit = weather.indexOf(' ');
+  if (weatherSplit > 0) {
+    drawTextUTF8(x + 3, 52, UI_FG, weather.substring(0, weatherSplit).c_str());
+    drawTextUTF8(x + 3, 70, UI_FG, weather.substring(weatherSplit + 1).c_str());
+  } else {
+    drawTextUTF8(x + 3, 52, UI_FG, weatherText);
+  }
+  drawTextUTF8(x + 3, 94, ILI9341_DARKGREY, "下一项");
+  String schedule(nextScheduleText);
+  int split = schedule.indexOf(' ');
+  if (split > 0) {
+    drawTextUTF8(x + 3, 114, UI_FG, schedule.substring(0, split).c_str());
+    drawTextUTF8(x + 3, 134, UI_FG, schedule.substring(split + 1).c_str());
+  } else {
+    drawTextUTF8(x + 3, 114, UI_FG, nextScheduleText);
+  }
 }
 
 void drawSettingsPage(bool force) {

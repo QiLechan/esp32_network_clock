@@ -13,6 +13,8 @@
 #include <BLEUtils.h>
 #include <BLEServer.h>
 #include <BLE2902.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
 
 #if __has_include(".env")
 #include ".env"
@@ -34,6 +36,12 @@
 #define TFT_RST    9
 #define TFT_DC     8
 #define TOUCH_CS   4
+
+// Set this to the GPIO connected to the TFT backlight to enable PWM dimming.
+// Keeping it at -1 is safe for displays whose backlight is wired directly to 3.3 V.
+#ifndef TFT_BACKLIGHT_PIN
+#define TFT_BACKLIGHT_PIN -1
+#endif
 
 extern const char *PROV_SERVICE_NAME;
 extern const char *BLE_PROV_SERVICE_UUID;
@@ -144,3 +152,38 @@ void showClockPage();
 void handleSettingsAction(ButtonAction action);
 void clearSavedWifiAndProvision();
 const char *resetReasonText(esp_reset_reason_t reason);
+
+struct ClockSettings {
+  char timezone[48];
+  uint8_t brightness;
+  uint8_t nightBrightness;
+  uint8_t nightStart;
+  uint8_t nightEnd;
+  float latitude;
+  float longitude;
+};
+
+struct ClockSchedule {
+  bool enabled;
+  bool alarm;
+  uint8_t hour;
+  uint8_t minute;
+  uint8_t weekMask;
+  uint8_t noticeMask;
+  char title[25];
+  char description[49];
+};
+
+extern ClockSettings deviceSettings;
+extern ClockSchedule schedules[5];
+extern char weatherText[32];
+extern char nextScheduleText[40];
+
+void loadFeatureSettings();
+void saveFeatureSettings();
+void loadSchedules();
+void updateBrightness();
+void updateWeather();
+void updateScheduleState();
+bool processFeatureCommand(const String &value, String &response);
+void drawFeaturePanels(bool force);
