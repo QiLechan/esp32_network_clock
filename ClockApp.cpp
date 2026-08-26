@@ -18,9 +18,10 @@ U8G2_FOR_ADAFRUIT_GFX u8g2Fonts;
 XPT2046_Touchscreen touch(TOUCH_CS);
 Preferences preferences;
 
-extern const uint16_t UI_BG = ILI9341_WHITE;
-extern const uint16_t UI_FG = ILI9341_BLACK;
-extern const uint8_t UI_LINE = 1;
+// Theme colors are mutable so applyNightTheme() can invert them at runtime.
+uint16_t UI_BG = ILI9341_WHITE;
+uint16_t UI_FG = ILI9341_BLACK;
+const uint8_t UI_LINE = 1;
 
 ClockState clockState = WAITING_FOR_WIFI;
 UiPage currentPage = PAGE_CLOCK;
@@ -64,6 +65,7 @@ void appSetup() {
 
   touch.begin();
   touch.setRotation(1);
+  loadTouchCalibration();
 
   loadFeatureSettings();
   loadSchedules();
@@ -130,6 +132,11 @@ void appLoop() {
       updateWeather();
       drawFeaturePanels(false);
     }
+    // Check night-mode theme roughly every minute.
+    if (millis() - lastThemeCheck >= 60000) {
+      lastThemeCheck = millis();
+      applyNightTheme();
+    }
   }
 
   if (currentPage == PAGE_SETTINGS && millis() - lastSettingsRefresh >= 1000) {
@@ -137,6 +144,7 @@ void appLoop() {
     drawSettingsInfoRows(false);
   }
 
+  webModeLoop();
   handleTouch();
 
   delay(5);
@@ -185,5 +193,29 @@ const char *resetReasonText(esp_reset_reason_t reason) {
       return "SDIO reset";
     default:
       return "unknown";
+  }
+}
+
+void applyNightTheme() {
+  struct tm now;
+  if (!getLocalTime(&now, 5)) return;
+  bool should = isNightHour(now.tm_hour);
+  if (should == uiDark) return;  // no change needed
+  uiDark = should;
+  if (should) {
+    UI_BG = ILI9341_BLACK;
+    UI_FG = ILI9341_WHITE;
+  } else {
+    UI_BG = ILI9341_WHITE;
+    UI_FG = ILI9341_BLACK;
+  }
+  // Force a full redraw so the new colors take effect immediately.
+  if (currentPage == PAGE_CLOCK) {
+    lastTimeText[0] = '\0';
+    lastDateText[0] = '\0';
+    drawStaticLayout();
+    if (clockState == TIME_READY) drawClock(true);
+  } else if (currentPage == PAGE_SETTINGS) {
+    drawSettingsPage(true);
   }
 }

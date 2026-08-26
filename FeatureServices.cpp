@@ -1,11 +1,18 @@
 #include "ClockAppInternal.h"
 
-ClockSettings deviceSettings = {"CST-8", 100, 12, 22, 7, 31.2304f, 121.4737f};
+// --- Globals required by the header but not owned by ClockApp.cpp ---
+
+WebModeState webMode = WEB_OFF;
+bool uiDark = false;
+unsigned long lastThemeCheck = 0;
+TaskHandle_t weatherTaskHandle = nullptr;
+
+ClockSettings deviceSettings = {"CST-8", 100, 12, 22, 7, 31.2304f, 121.4737f, 1, FACE_MINIMAL};
 ClockSchedule schedules[5] = {};
 char weatherText[32] = "天气等待更新";
+char weatherDetail[24] = "";
 char nextScheduleText[40] = "暂无日程";
 
-static unsigned long lastWeatherUpdate = 0;
 static int lastBrightness = -1;
 static int lastAlertMinute = -1;
 
@@ -13,6 +20,10 @@ static void copyText(char *target, size_t size, const String &value) {
   strncpy(target, value.c_str(), size - 1);
   target[size - 1] = '\0';
 }
+
+// =========================================================================== //
+// Settings persistence
+// =========================================================================== //
 
 void loadFeatureSettings() {
   preferences.begin("clock-cfg", true);
@@ -23,6 +34,8 @@ void loadFeatureSettings() {
   deviceSettings.nightEnd = preferences.getUChar("night-e", 7);
   deviceSettings.latitude = preferences.getFloat("lat", 31.2304f);
   deviceSettings.longitude = preferences.getFloat("lon", 121.4737f);
+  deviceSettings.hour24 = preferences.getUChar("h24", 1);
+  deviceSettings.face = preferences.getUChar("face", FACE_MINIMAL);
   preferences.end();
 }
 
@@ -35,8 +48,14 @@ void saveFeatureSettings() {
   preferences.putUChar("night-e", deviceSettings.nightEnd);
   preferences.putFloat("lat", deviceSettings.latitude);
   preferences.putFloat("lon", deviceSettings.longitude);
+  preferences.putUChar("h24", deviceSettings.hour24);
+  preferences.putUChar("face", deviceSettings.face);
   preferences.end();
 }
+
+// =========================================================================== //
+// Schedule persistence
+// =========================================================================== //
 
 void loadSchedules() {
   preferences.begin("clock-plan", true);
@@ -65,7 +84,11 @@ void loadSchedules() {
   preferences.end();
 }
 
-static bool isNightHour(uint8_t hour) {
+// =========================================================================== //
+// Night theme + brightness
+// =========================================================================== //
+
+bool isNightHour(uint8_t hour) {
   if (deviceSettings.nightStart == deviceSettings.nightEnd) return false;
   if (deviceSettings.nightStart < deviceSettings.nightEnd)
     return hour >= deviceSettings.nightStart && hour < deviceSettings.nightEnd;
@@ -85,6 +108,10 @@ void updateBrightness() {
 #endif
 }
 
+// =========================================================================== //
+// Weather fetch (background FreeRTOS task)
+// =========================================================================== //
+
 static const char *weatherName(int code) {
   if (code == 0) return "晴";
   if (code <= 3) return "多云";
@@ -96,36 +123,78 @@ static const char *weatherName(int code) {
   return "雷雨";
 }
 
-void updateWeather() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (lastWeatherUpdate != 0 && millis() - lastWeatherUpdate < 30UL * 60UL * 1000UL) return;
-  lastWeatherUpdate = millis();
+static bool fetchWeather() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
   String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(deviceSettings.latitude, 4) +
-    "&longitude=" + String(deviceSettings.longitude, 4) + "&current=temperature_2m,weather_code&timezone=auto";
+    "&longitude=" + String(deviceSettings.longitude, 4) +
+    "&current=temperature_2m,weather_code"
+    "&daily=temperature_2m_max,temperature_2m_min"
+    "&timezone=auto&forecast_days=1";
+
   HTTPClient http;
-  http.setTimeout(6000);
-  if (!http.begin(url)) return;
+  http.setTimeout(8000);
+  if (!http.begin(url)) return false;
+
   int status = http.GET();
+  bool ok = false;
   if (status == HTTP_CODE_OK) {
     JsonDocument doc;
     if (deserializeJson(doc, http.getString()) == DeserializationError::Ok) {
       float temperature = doc["current"]["temperature_2m"] | 0.0f;
       int code = doc["current"]["weather_code"] | -1;
+      float tempMax = doc["daily"]["temperature_2m_max"][0] | 0.0f;
+      float tempMin = doc["daily"]["temperature_2m_min"][0] | 0.0f;
       snprintf(weatherText, sizeof(weatherText), "%s %.0f°C", weatherName(code), temperature);
+      snprintf(weatherDetail, sizeof(weatherDetail), "高%.0f° 低%.0f°", tempMax, tempMin);
+      ok = true;
     }
   }
   http.end();
+  return ok;
 }
+
+static void weatherTaskLoop(void *param) {
+  (void)param;
+  for (;;) {
+    bool ok = fetchWeather();
+    // 30 min on success, 60 sec on failure, or wake early on notify.
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ok ? 30UL * 60UL * 1000UL : 60UL * 1000UL));
+  }
+}
+
+void startWeatherTask() {
+  if (weatherTaskHandle == nullptr) {
+    xTaskCreate(weatherTaskLoop, "weather", 8192, nullptr, 1, &weatherTaskHandle);
+  }
+}
+
+void requestWeatherRefresh() {
+  if (weatherTaskHandle != nullptr) {
+    xTaskNotifyGive(weatherTaskHandle);
+  }
+}
+
+// Backward-compat wrapper — ClockApp.cpp still calls this from the main loop.
+// It simply ensures the background task is running.
+void updateWeather() {
+  startWeatherTask();
+}
+
+// =========================================================================== //
+// Schedule state (next-up + reminders)
+// =========================================================================== //
 
 void updateScheduleState() {
   struct tm now;
   if (!getLocalTime(&now, 5)) return;
-  int weekdayBit = 1 << now.tm_wday;
+
   int bestMinutes = 8 * 24 * 60;
   int best = -1;
   for (uint8_t i = 0; i < 5; ++i) {
     ClockSchedule &item = schedules[i];
     if (!item.enabled || item.weekMask == 0) continue;
+
     static const int noticeOffsets[] = {0, 5, 15, 30, 60};
     int nowAbsolute = now.tm_yday * 1440 + now.tm_hour * 60 + now.tm_min;
     for (uint8_t notice = 0; notice < 5; ++notice) {
@@ -139,6 +208,7 @@ void updateScheduleState() {
         queueStatus(item.title);
       }
     }
+
     for (int day = 0; day < 7; ++day) {
       int targetDay = (now.tm_wday + day) % 7;
       if (!(item.weekMask & (1 << targetDay))) continue;
@@ -151,6 +221,10 @@ void updateScheduleState() {
   if (best < 0) copyText(nextScheduleText, sizeof(nextScheduleText), "暂无日程");
   else snprintf(nextScheduleText, sizeof(nextScheduleText), "%02u:%02u %s", schedules[best].hour, schedules[best].minute, schedules[best].title);
 }
+
+// =========================================================================== //
+// BLE command processing (CFG + SCHED writes)
+// =========================================================================== //
 
 static bool splitField(const String &source, int index, String &result) {
   int start = 0;
@@ -165,6 +239,8 @@ static bool splitField(const String &source, int index, String &result) {
 }
 
 bool processFeatureCommand(const String &value, String &response) {
+  // CFG|tz|bright|night|n-s|n-e|lat|lon|h24|face
+  // Fields 8 (h24) and 9 (face) are optional — old Android apps can omit them.
   if (value.startsWith("CFG|")) {
     String field;
     if (!splitField(value, 1, field) || field.length() == 0 || field.length() >= (int)sizeof(deviceSettings.timezone)) return false;
@@ -175,12 +251,22 @@ bool processFeatureCommand(const String &value, String &response) {
     splitField(value, 5, field); deviceSettings.nightEnd = constrain(field.toInt(), 0, 23);
     splitField(value, 6, field); deviceSettings.latitude = field.toFloat();
     splitField(value, 7, field); deviceSettings.longitude = field.toFloat();
+    // Optional field 8: 24-hour format (1=24h, 0=12h)
+    if (splitField(value, 8, field) && field.length() > 0) {
+      deviceSettings.hour24 = field.toInt() != 0 ? 1 : 0;
+    }
+    // Optional field 9: clock face index (0..FACE_COUNT-1)
+    if (splitField(value, 9, field) && field.length() > 0) {
+      deviceSettings.face = constrain(field.toInt(), 0, (int)(FACE_COUNT - 1));
+    }
     saveFeatureSettings();
     setenv("TZ", deviceSettings.timezone, 1); tzset();
-    lastWeatherUpdate = 0;
+    requestWeatherRefresh();
     response = "CFG_OK";
     return true;
   }
+
+  // SCHED|slot|enabled|alarm|h|m|weekMask|noticeMask|title|description
   if (value.startsWith("SCHED|")) {
     String field;
     splitField(value, 1, field); int slot = field.toInt();
@@ -196,10 +282,65 @@ bool processFeatureCommand(const String &value, String &response) {
     splitField(value, 9, field); copyText(item.description, sizeof(item.description), field);
     preferences.begin("clock-plan", false);
     char key[8]; snprintf(key, sizeof(key), "s%d", slot);
-    String raw = String(item.enabled ? 1 : 0) + "|" + (item.alarm ? 1 : 0) + "|" + item.hour + "|" + item.minute + "|" + item.weekMask + "|" + item.noticeMask + "|" + item.title + "|" + item.description;
+    // Cast uint8_t fields to int so String treats them as numbers, not chars.
+    String raw = String(item.enabled ? 1 : 0) + "|" + (item.alarm ? 1 : 0) + "|" +
+      (int)item.hour + "|" + (int)item.minute + "|" + (int)item.weekMask + "|" +
+      (int)item.noticeMask + "|" + item.title + "|" + item.description;
     preferences.putString(key, raw); preferences.end();
     response = "SCHED_OK";
     return true;
   }
   return false;
+}
+
+// =========================================================================== //
+// BLE GET response builders (called by Provisioning.cpp onWrite)
+// =========================================================================== //
+
+void buildCfgResponse(String &out) {
+  out = "CFG_RSP|";
+  out += deviceSettings.timezone;
+  out += "|";
+  out += String(deviceSettings.brightness);
+  out += "|";
+  out += String(deviceSettings.nightBrightness);
+  out += "|";
+  out += String(deviceSettings.nightStart);
+  out += "|";
+  out += String(deviceSettings.nightEnd);
+  out += "|";
+  out += String(deviceSettings.latitude, 4);
+  out += "|";
+  out += String(deviceSettings.longitude, 4);
+  out += "|";
+  out += String(deviceSettings.hour24);
+  out += "|";
+  out += String(deviceSettings.face);
+}
+
+void buildScheduleResponse() {
+  if (provisioningWifiCharacteristic == nullptr) return;
+  for (uint8_t i = 0; i < 5; ++i) {
+    ClockSchedule &item = schedules[i];
+    // Skip slots that were never configured.
+    if (!item.enabled && item.weekMask == 0 && item.hour == 0 && item.minute == 0) continue;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "SCHED|%d|%d|%d|%02d|%02d|%d|%d|%s|%s",
+      i, item.enabled ? 1 : 0, item.alarm ? 1 : 0,
+      item.hour, item.minute, item.weekMask, item.noticeMask,
+      item.title, item.description);
+    provisioningWifiCharacteristic->setValue(buf);
+    provisioningWifiCharacteristic->notify();
+    // Give the BLE stack time to flush each notification.
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  provisioningWifiCharacteristic->setValue("SCHED_END");
+  provisioningWifiCharacteristic->notify();
+}
+
+void buildVerResponse(String &out) {
+  out = "VER_RSP|";
+  out += CLOCK_PROTOCOL_VERSION;
+  out += "|";
+  out += CLOCK_FIRMWARE_VERSION;
 }

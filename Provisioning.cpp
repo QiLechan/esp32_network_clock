@@ -15,6 +15,28 @@ class WifiCredentialCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *characteristic) {
     String value = characteristic->getValue();
 
+    // --- Read-only GET queries (do not modify settings) ---
+    if (value.startsWith("GET|CFG")) {
+      String rsp;
+      buildCfgResponse(rsp);
+      characteristic->setValue(rsp.c_str());
+      characteristic->notify();
+      return;
+    }
+    if (value.startsWith("GET|SCHED")) {
+      // Sends one notify per occupied slot, then "SCHED_END".
+      buildScheduleResponse();
+      return;
+    }
+    if (value.startsWith("GET|VER")) {
+      String rsp;
+      buildVerResponse(rsp);
+      characteristic->setValue(rsp.c_str());
+      characteristic->notify();
+      return;
+    }
+
+    // --- Write commands (CFG, SCHED) ---
     String featureResponse;
     if (processFeatureCommand(value, featureResponse)) {
       characteristic->setValue(featureResponse.c_str());
@@ -23,6 +45,7 @@ class WifiCredentialCallbacks : public BLECharacteristicCallbacks {
       return;
     }
 
+    // --- WiFi provisioning (SSID|password) ---
     if (value.startsWith("WIFI|")) value = value.substring(5);
 
     int separator = value.indexOf('|');

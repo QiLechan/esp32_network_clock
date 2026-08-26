@@ -15,6 +15,12 @@
 #include <BLE2902.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <DNSServer.h>
+#include <HTTPUpdateServer.h>
+#include <task.h>
+#include "LunarCalendar.h"
 
 #if __has_include(".env")
 #include ".env"
@@ -43,6 +49,11 @@
 #define TFT_BACKLIGHT_PIN -1
 #endif
 
+// Protocol version reported via GET|VER. Bump whenever the BLE command format
+// changes so the Android app can warn about a mismatch.
+#define CLOCK_PROTOCOL_VERSION 2
+#define CLOCK_FIRMWARE_VERSION "2026.8.26"
+
 extern const char *PROV_SERVICE_NAME;
 extern const char *BLE_PROV_SERVICE_UUID;
 extern const char *BLE_PROV_WIFI_CHAR_UUID;
@@ -58,8 +69,9 @@ extern U8G2_FOR_ADAFRUIT_GFX u8g2Fonts;
 extern XPT2046_Touchscreen touch;
 extern Preferences preferences;
 
-extern const uint16_t UI_BG;
-extern const uint16_t UI_FG;
+// Theme colors are mutable so the night theme can invert them at runtime.
+extern uint16_t UI_BG;
+extern uint16_t UI_FG;
 extern const uint8_t UI_LINE;
 
 enum ClockState {
@@ -70,13 +82,29 @@ enum ClockState {
 
 enum UiPage {
   PAGE_CLOCK,
-  PAGE_SETTINGS
+  PAGE_SETTINGS,
+  PAGE_WEB
+};
+
+enum ClockFace {
+  FACE_MINIMAL = 0,
+  FACE_LARGE = 1,
+  FACE_ANALOG = 2,
+  FACE_COUNT = 3
+};
+
+enum WebModeState {
+  WEB_OFF,
+  WEB_STA,
+  WEB_AP
 };
 
 enum ButtonAction {
   ACTION_REPROVISION,
   ACTION_CLEAR_WIFI,
   ACTION_SYNC_TIME,
+  ACTION_WEB_START,
+  ACTION_RECALIBRATE,
   ACTION_BACK
 };
 
@@ -91,6 +119,7 @@ struct TouchButton {
 
 extern ClockState clockState;
 extern UiPage currentPage;
+extern WebModeState webMode;
 extern bool timeConfigured;
 extern bool provisioningStarted;
 extern bool pendingBleCredentials;
@@ -102,7 +131,9 @@ extern unsigned long lastClockDraw;
 extern unsigned long lastSyncCheck;
 extern unsigned long lastTouchAt;
 extern unsigned long lastSettingsRefresh;
+extern unsigned long lastThemeCheck;
 extern int8_t activeTouchTransform;
+extern bool uiDark;
 extern char lastTimeText[16];
 extern char lastDateText[24];
 extern char lastStatusText[48];
@@ -113,6 +144,7 @@ extern char activeProvisionSsid[33];
 extern char activeProvisionPassword[65];
 extern volatile bool pendingStatus;
 extern portMUX_TYPE statusMux;
+extern TaskHandle_t weatherTaskHandle;
 
 extern const int16_t TOUCH_RAW_MIN_X;
 extern const int16_t TOUCH_RAW_MAX_X;
@@ -149,9 +181,21 @@ bool mapTouchCandidate(const TS_Point &point, uint8_t transform, int16_t *screen
 bool touchHitsRect(const TS_Point &point, int16_t rectX, int16_t rectY, int16_t rectW, int16_t rectH);
 void showSettingsPage();
 void showClockPage();
+void showWebModePage();
 void handleSettingsAction(ButtonAction action);
 void clearSavedWifiAndProvision();
 const char *resetReasonText(esp_reset_reason_t reason);
+void applyNightTheme();
+
+// Touch calibration persistence + gesture support.
+void loadTouchCalibration();
+void saveTouchCalibration(int8_t transform);
+
+// Web configuration + OTA entry points (defined in WebServices.cpp).
+void startWebMode();
+void stopWebMode();
+void webModeLoop();
+void drawWebModePage();
 
 struct ClockSettings {
   char timezone[48];
@@ -161,6 +205,8 @@ struct ClockSettings {
   uint8_t nightEnd;
   float latitude;
   float longitude;
+  uint8_t hour24;   // 1 = 24-hour, 0 = 12-hour
+  uint8_t face;     // ClockFace
 };
 
 struct ClockSchedule {
@@ -177,13 +223,20 @@ struct ClockSchedule {
 extern ClockSettings deviceSettings;
 extern ClockSchedule schedules[5];
 extern char weatherText[32];
+extern char weatherDetail[24];
 extern char nextScheduleText[40];
 
 void loadFeatureSettings();
 void saveFeatureSettings();
 void loadSchedules();
+bool isNightHour(uint8_t hour);
 void updateBrightness();
 void updateWeather();
+void startWeatherTask();
+void requestWeatherRefresh();
 void updateScheduleState();
 bool processFeatureCommand(const String &value, String &response);
+void buildCfgResponse(String &out);
+void buildScheduleResponse();
+void buildVerResponse(String &out);
 void drawFeaturePanels(bool force);
