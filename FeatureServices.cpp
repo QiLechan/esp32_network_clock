@@ -1,4 +1,6 @@
 #include "ClockAppInternal.h"
+#include <stdio.h>
+#include <string.h>
 
 // --- Globals required by the header but not owned by ClockApp.cpp ---
 
@@ -7,14 +9,36 @@ bool uiDark = false;
 unsigned long lastThemeCheck = 0;
 TaskHandle_t weatherTaskHandle = nullptr;
 
-ClockSettings deviceSettings = {"CST-8", 100, 12, 22, 7, 31.2304f, 121.4737f, 1, FACE_MINIMAL};
+// Fields after `face` are the optional 2026-09 additions:
+// screenOff, screenOffStart, screenOffEnd, autoBright, lightDarkTheme
+ClockSettings deviceSettings = {"CST-8", 100, 12, 22, 7, 31.2304f, 121.4737f, 1, FACE_MINIMAL, 0, 1, 6, 0, 0};
 ClockSchedule schedules[5] = {};
 char weatherText[32] = "天气等待更新";
 char weatherDetail[24] = "";
 char nextScheduleText[40] = "暂无日程";
 
-static int lastBrightness = -1;
+char airText[24] = "--";
+char pmText[20] = "";
+char uvText[16] = "";
+char sunText[20] = "";
+char sunsetText[20] = "";
+int airAqi = -1;
+bool screenOffActive = false;
+uint32_t bootCount = 0;
+uint32_t crashCount = 0;
+char lastResetText[32] = "";
+
+// Where the current clock value came from.
+enum TimeSource { TIME_SRC_UNKNOWN = 0, TIME_SRC_NTP, TIME_SRC_SNAPSHOT, TIME_SRC_MANUAL };
+static TimeSource timeSource = TIME_SRC_UNKNOWN;
+
 static int lastAlertMinute = -1;
+static unsigned long lastSnapshotSave = 0;
+
+// Backlight PWM state (only meaningful when TFT_BACKLIGHT_PIN is wired).
+#if TFT_BACKLIGHT_PIN >= 0
+static int lastBrightness = -1;
+#endif
 
 static void copyText(char *target, size_t size, const String &value) {
   strncpy(target, value.c_str(), size - 1);
@@ -36,6 +60,11 @@ void loadFeatureSettings() {
   deviceSettings.longitude = preferences.getFloat("lon", 121.4737f);
   deviceSettings.hour24 = preferences.getUChar("h24", 1);
   deviceSettings.face = preferences.getUChar("face", FACE_MINIMAL);
+  deviceSettings.screenOff = preferences.getUChar("so", 0);
+  deviceSettings.screenOffStart = preferences.getUChar("so-s", 1);
+  deviceSettings.screenOffEnd = preferences.getUChar("so-e", 6);
+  deviceSettings.autoBright = preferences.getUChar("ab", 0);
+  deviceSettings.lightDarkTheme = preferences.getUChar("lt-dark", 0);
   preferences.end();
 }
 
@@ -50,6 +79,11 @@ void saveFeatureSettings() {
   preferences.putFloat("lon", deviceSettings.longitude);
   preferences.putUChar("h24", deviceSettings.hour24);
   preferences.putUChar("face", deviceSettings.face);
+  preferences.putUChar("so", deviceSettings.screenOff);
+  preferences.putUChar("so-s", deviceSettings.screenOffStart);
+  preferences.putUChar("so-e", deviceSettings.screenOffEnd);
+  preferences.putUChar("ab", deviceSettings.autoBright);
+  preferences.putUChar("lt-dark", deviceSettings.lightDarkTheme);
   preferences.end();
 }
 
@@ -95,16 +129,52 @@ bool isNightHour(uint8_t hour) {
   return hour >= deviceSettings.nightStart || hour < deviceSettings.nightEnd;
 }
 
-void updateBrightness() {
+// Prepare the backlight PWM channel. Arduino-ESP32 3.x requires an explicit
+// ledcAttach() before analogWrite() can drive the pin; 2.x uses ledcSetup().
+void backlightSetup() {
 #if TFT_BACKLIGHT_PIN >= 0
-  struct tm now;
-  uint8_t percent = deviceSettings.brightness;
-  if (getLocalTime(&now, 5) && isNightHour(now.tm_hour)) percent = deviceSettings.nightBrightness;
-  int duty = map(constrain(percent, 0, 100), 0, 100, 0, 255);
+  pinMode(TFT_BACKLIGHT_PIN, OUTPUT);
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(TFT_BACKLIGHT_PIN, 5000, 8);
+#else
+  ledcSetup(0, 5000, 8);
+  ledcAttachPin(TFT_BACKLIGHT_PIN, 0);
+#endif
+  analogWrite(TFT_BACKLIGHT_PIN, 255);
+  lastBrightness = 255;
+  Serial.print("Backlight PWM on GPIO");
+  Serial.println(TFT_BACKLIGHT_PIN);
+#else
+  Serial.println("Backlight pin not wired (TFT_BACKLIGHT_PIN=-1)");
+#endif
+}
+
+void updateBrightness() {
+  // A blanked screen wins over every other brightness rule.
+  int percent = 0;
+  if (!screenOffActive) {
+    struct tm now;
+    bool atNight = getLocalTime(&now, 5) && isNightHour(now.tm_hour);
+    percent = atNight ? deviceSettings.nightBrightness : deviceSettings.brightness;
+
+    // Ambient-light tracking (only useful when the backlight is PWM driven).
+    int ambient = lightSensorPercent();
+    if (deviceSettings.autoBright && ambient >= 0) {
+      const int floorPct = 8;   // never go fully black while awake
+      int top = percent < floorPct ? floorPct : percent;
+      percent = floorPct + (top - floorPct) * ambient / 100;
+    }
+  }
+  percent = constrain(percent, 0, 100);
+
+#if TFT_BACKLIGHT_PIN >= 0
+  int duty = map(percent, 0, 100, 0, 255);
   if (duty != lastBrightness) {
     lastBrightness = duty;
     analogWrite(TFT_BACKLIGHT_PIN, duty);
   }
+#else
+  (void)percent;  // no PWM pin: the screen can only be blanked, not dimmed
 #endif
 }
 
@@ -123,13 +193,48 @@ static const char *weatherName(int code) {
   return "雷雨";
 }
 
+// US AQI bands line up with the Chinese 优/良/轻度/中度/重度/严重 bands, so the
+// short label is shown on the panel and the long one on the status page.
+static const char *aqiShortName(int aqi) {
+  if (aqi <= 50) return "优";
+  if (aqi <= 100) return "良";
+  if (aqi <= 150) return "轻";
+  if (aqi <= 200) return "中";
+  if (aqi <= 300) return "重";
+  return "严";
+}
+
+const char *aqiLongName(int aqi) {
+  if (aqi < 0) return "--";
+  if (aqi <= 50) return "优";
+  if (aqi <= 100) return "良";
+  if (aqi <= 150) return "轻度污染";
+  if (aqi <= 200) return "中度污染";
+  if (aqi <= 300) return "重度污染";
+  return "严重污染";
+}
+
+// Open-Meteo returns ISO timestamps like "2026-09-18T05:32"; keep HH:MM only.
+static void copyClockTime(char *out, size_t size, const char *prefix, const char *iso) {
+  if (iso == nullptr) {
+    out[0] = '\0';
+    return;
+  }
+  const char *t = strchr(iso, 'T');
+  if (t == nullptr || strlen(t) < 6) {
+    out[0] = '\0';
+    return;
+  }
+  snprintf(out, size, "%s%.5s", prefix, t + 1);
+}
+
 static bool fetchWeather() {
   if (WiFi.status() != WL_CONNECTED) return false;
 
   String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(deviceSettings.latitude, 4) +
     "&longitude=" + String(deviceSettings.longitude, 4) +
     "&current=temperature_2m,weather_code"
-    "&daily=temperature_2m_max,temperature_2m_min"
+    "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset"
     "&timezone=auto&forecast_days=1";
 
   HTTPClient http;
@@ -147,6 +252,47 @@ static bool fetchWeather() {
       float tempMin = doc["daily"]["temperature_2m_min"][0] | 0.0f;
       snprintf(weatherText, sizeof(weatherText), "%s %.0f°C", weatherName(code), temperature);
       snprintf(weatherDetail, sizeof(weatherDetail), "高%.0f° 低%.0f°", tempMax, tempMin);
+
+      const char *sunriseIso = doc["daily"]["sunrise"][0] | "";
+      const char *sunsetIso = doc["daily"]["sunset"][0] | "";
+      copyClockTime(sunText, sizeof(sunText), "日出 ", sunriseIso);
+      copyClockTime(sunsetText, sizeof(sunsetText), "日落 ", sunsetIso);
+      ok = true;
+    }
+  }
+  http.end();
+  return ok;
+}
+
+// Air quality lives on a separate Open-Meteo host: AQI, PM2.5 and UV index.
+static bool fetchAirQuality() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  String url = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=" +
+    String(deviceSettings.latitude, 4) + "&longitude=" + String(deviceSettings.longitude, 4) +
+    "&current=us_aqi,pm2_5,uv_index&timezone=auto";
+
+  HTTPClient http;
+  http.setTimeout(8000);
+  if (!http.begin(url)) return false;
+
+  int status = http.GET();
+  bool ok = false;
+  if (status == HTTP_CODE_OK) {
+    JsonDocument doc;
+    if (deserializeJson(doc, http.getString()) == DeserializationError::Ok) {
+      airAqi = doc["current"]["us_aqi"] | -1;
+      float pm = doc["current"]["pm2_5"] | 0.0f;
+      float uv = doc["current"]["uv_index"] | -1.0f;
+      if (airAqi >= 0) {
+        snprintf(airText, sizeof(airText), "空气 %s%d", aqiShortName(airAqi), airAqi);
+      } else {
+        strncpy(airText, "--", sizeof(airText) - 1);
+        airText[sizeof(airText) - 1] = '\0';
+      }
+      snprintf(pmText, sizeof(pmText), "PM %.0f", pm);
+      if (uv >= 0.0f) snprintf(uvText, sizeof(uvText), "UV %.0f", uv);
+      else strncpy(uvText, "UV --", sizeof(uvText) - 1);
       ok = true;
     }
   }
@@ -157,9 +303,12 @@ static bool fetchWeather() {
 static void weatherTaskLoop(void *param) {
   (void)param;
   for (;;) {
-    bool ok = fetchWeather();
+    bool wxOk = fetchWeather();
+    // Air quality is an optional extra: its success or failure must never
+    // change the retry window, which follows the weather fetch alone.
+    fetchAirQuality();
     // 30 min on success, 60 sec on failure, or wake early on notify.
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ok ? 30UL * 60UL * 1000UL : 60UL * 1000UL));
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wxOk ? 30UL * 60UL * 1000UL : 60UL * 1000UL));
   }
 }
 
@@ -206,6 +355,8 @@ void updateScheduleState() {
       if ((item.weekMask & (1 << noticeDay)) && noticeMinutes == now.tm_hour * 60 + now.tm_min && lastAlertMinute != nowAbsolute) {
         lastAlertMinute = nowAbsolute;
         queueStatus(item.title);
+        // A reminder must never be swallowed by the night screen-off window.
+        if (screenOffActive) wakeScreen();
       }
     }
 
@@ -220,6 +371,97 @@ void updateScheduleState() {
   }
   if (best < 0) copyText(nextScheduleText, sizeof(nextScheduleText), "暂无日程");
   else snprintf(nextScheduleText, sizeof(nextScheduleText), "%02u:%02u %s", schedules[best].hour, schedules[best].minute, schedules[best].title);
+}
+
+// =========================================================================== //
+// Time persistence, manual time, boot diagnostics
+// =========================================================================== //
+
+void markTimeSynced() {
+  timeSource = TIME_SRC_NTP;
+  saveTimeSnapshot();
+}
+
+// Persist the current clock so a power cut does not wipe it.
+void saveTimeSnapshot() {
+  struct tm now;
+  if (!getLocalTime(&now, 5)) return;
+  time_t epoch = mktime(&now);
+  if (epoch <= 0) return;
+
+  preferences.begin("clock-time", false);
+  preferences.putUInt("epoch", (uint32_t)epoch);
+  preferences.end();
+  lastSnapshotSave = millis();
+}
+
+// Restore the last known time at boot so the clock runs while offline.
+bool restoreTimeSnapshot() {
+  preferences.begin("clock-time", true);
+  uint32_t epoch = preferences.getUInt("epoch", 0);
+  preferences.end();
+  if (epoch < 1735689600UL) return false;  // earlier than 2025-01-01 => junk
+
+  struct timeval tv;
+  tv.tv_sec = (time_t)epoch;
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+  timeSource = TIME_SRC_SNAPSHOT;
+  return true;
+}
+
+void applyManualTime(struct tm &draft) {
+  draft.tm_isdst = -1;
+  time_t epoch = mktime(&draft);
+  if (epoch <= 0) return;
+
+  struct timeval tv;
+  tv.tv_sec = epoch;
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+  timeSource = TIME_SRC_MANUAL;
+  saveTimeSnapshot();
+  queueStatus("时间已设置");
+}
+
+const char *timeSourceText() {
+  switch (timeSource) {
+    case TIME_SRC_NTP: return "网络校时";
+    case TIME_SRC_SNAPSHOT: return "断电保持";
+    case TIME_SRC_MANUAL: return "手动设置";
+    default: return "未校时";
+  }
+}
+
+void recordBootInfo() {
+  esp_reset_reason_t reason = esp_reset_reason();
+  strncpy(lastResetText, resetReasonText(reason), sizeof(lastResetText) - 1);
+  lastResetText[sizeof(lastResetText) - 1] = '\0';
+
+  bool abnormal = (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+                   reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT ||
+                   reason == ESP_RST_BROWNOUT);
+
+  preferences.begin("clock-diag", false);
+  bootCount = preferences.getUInt("boots", 0) + 1;
+  crashCount = preferences.getUInt("crashes", 0) + (abnormal ? 1 : 0);
+  preferences.putUInt("boots", bootCount);
+  preferences.putUInt("crashes", crashCount);
+  preferences.putUInt("last-reset", (uint32_t)reason);
+  preferences.end();
+
+  Serial.print("Boot #");
+  Serial.print(bootCount);
+  Serial.print(" (abnormal: ");
+  Serial.print(crashCount);
+  Serial.print("), previous reset: ");
+  Serial.println(lastResetText);
+}
+
+// Called once per second: persist the clock every five minutes.
+void updateTimePersistence() {
+  if (clockState != TIME_READY) return;
+  if (millis() - lastSnapshotSave >= 5UL * 60UL * 1000UL) saveTimeSnapshot();
 }
 
 // =========================================================================== //
@@ -258,6 +500,24 @@ bool processFeatureCommand(const String &value, String &response) {
     // Optional field 9: clock face index (0..FACE_COUNT-1)
     if (splitField(value, 9, field) && field.length() > 0) {
       deviceSettings.face = constrain(field.toInt(), 0, (int)(FACE_COUNT - 1));
+    }
+    // Optional field 10: screen-off during the deep-night window
+    if (splitField(value, 10, field) && field.length() > 0) {
+      deviceSettings.screenOff = field.toInt() != 0 ? 1 : 0;
+    }
+    if (splitField(value, 11, field) && field.length() > 0) {
+      deviceSettings.screenOffStart = constrain(field.toInt(), 0, 23);
+    }
+    if (splitField(value, 12, field) && field.length() > 0) {
+      deviceSettings.screenOffEnd = constrain(field.toInt(), 0, 23);
+    }
+    // Optional field 13: follow the ambient light sensor for brightness
+    if (splitField(value, 13, field) && field.length() > 0) {
+      deviceSettings.autoBright = field.toInt() != 0 ? 1 : 0;
+    }
+    // Optional field 14: dark theme when the room is dark
+    if (splitField(value, 14, field) && field.length() > 0) {
+      deviceSettings.lightDarkTheme = field.toInt() != 0 ? 1 : 0;
     }
     saveFeatureSettings();
     setenv("TZ", deviceSettings.timezone, 1); tzset();
@@ -316,6 +576,17 @@ void buildCfgResponse(String &out) {
   out += String(deviceSettings.hour24);
   out += "|";
   out += String(deviceSettings.face);
+  // Trailing 2026-09 additions (fields 10..14) — old apps ignore them.
+  out += "|";
+  out += String(deviceSettings.screenOff);
+  out += "|";
+  out += String(deviceSettings.screenOffStart);
+  out += "|";
+  out += String(deviceSettings.screenOffEnd);
+  out += "|";
+  out += String(deviceSettings.autoBright);
+  out += "|";
+  out += String(deviceSettings.lightDarkTheme);
 }
 
 void buildScheduleResponse() {

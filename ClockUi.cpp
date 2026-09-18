@@ -1,17 +1,78 @@
 #include "ClockAppInternal.h"
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 
-// --- Settings buttons: 6 buttons in 3 rows of 2 ---
+// --- Settings buttons: 8 buttons in 4 rows of 2 ---
 
 extern const TouchButton SETTINGS_BUTTONS[] = {
-  {10,  108, 146, 34, "重新配网", ACTION_REPROVISION},
-  {164, 108, 146, 34, "清除WiFi", ACTION_CLEAR_WIFI},
-  {10,  148, 146, 34, "立即校时", ACTION_SYNC_TIME},
-  {164, 148, 146, 34, "Web配置", ACTION_WEB_START},
-  {10,  188, 146, 34, "触摸校准", ACTION_RECALIBRATE},
-  {164, 188, 146, 34, "返回",     ACTION_BACK}
+  {10,  106, 146, 28, "重新配网", ACTION_REPROVISION},
+  {164, 106, 146, 28, "清除WiFi", ACTION_CLEAR_WIFI},
+  {10,  140, 146, 28, "立即校时", ACTION_SYNC_TIME},
+  {164, 140, 146, 28, "调整时间", ACTION_TIME_SET},
+  {10,  174, 146, 28, "Web配置",  ACTION_WEB_START},
+  {164, 174, 146, 28, "系统状态", ACTION_STATUS},
+  {10,  208, 146, 28, "触摸校准", ACTION_RECALIBRATE},
+  {164, 208, 146, 28, "返回",     ACTION_BACK}
 };
 extern const uint8_t SETTINGS_BUTTON_COUNT = sizeof(SETTINGS_BUTTONS) / sizeof(SETTINGS_BUTTONS[0]);
+
+// Footer strip on the clock page — the month calendar opens from here.
+// The label is painted by drawStaticLayout(), this array is for hit testing.
+extern const TouchButton CLOCK_FOOTER_BUTTONS[] = {
+  {84, 204, 106, 36, "月历", ACTION_CAL_OPEN}
+};
+extern const uint8_t CLOCK_FOOTER_BUTTON_COUNT = sizeof(CLOCK_FOOTER_BUTTONS) / sizeof(CLOCK_FOOTER_BUTTONS[0]);
+
+// Month calendar: prev / next in the header, back in the bottom-right corner.
+extern const TouchButton CALENDAR_BUTTONS[] = {
+  {186, 4,   58, 26, "上月", ACTION_CAL_PREV},
+  {250, 4,   64, 26, "下月", ACTION_CAL_NEXT},
+  {250, 206, 66, 30, "返回", ACTION_BACK}
+};
+extern const uint8_t CALENDAR_BUTTON_COUNT = sizeof(CALENDAR_BUTTONS) / sizeof(CALENDAR_BUTTONS[0]);
+
+// Manual time page: 4 columns x 3 rows.
+extern const TouchButton TIME_SET_BUTTONS[] = {
+  {10,  130, 74, 32, "年-", TS_YEAR_DOWN},
+  {86,  130, 74, 32, "年+", TS_YEAR_UP},
+  {162, 130, 74, 32, "月-", TS_MONTH_DOWN},
+  {238, 130, 74, 32, "月+", TS_MONTH_UP},
+  {10,  168, 74, 32, "日-", TS_DAY_DOWN},
+  {86,  168, 74, 32, "日+", TS_DAY_UP},
+  {162, 168, 74, 32, "时-", TS_HOUR_DOWN},
+  {238, 168, 74, 32, "时+", TS_HOUR_UP},
+  {10,  206, 74, 32, "分-", TS_MIN_DOWN},
+  {86,  206, 74, 32, "分+", TS_MIN_UP},
+  {162, 206, 74, 32, "保存", TS_SAVE},
+  {238, 206, 74, 32, "返回", ACTION_BACK}
+};
+extern const uint8_t TIME_SET_BUTTON_COUNT = sizeof(TIME_SET_BUTTONS) / sizeof(TIME_SET_BUTTONS[0]);
+
+// Calendar grid geometry (mirrored by calendarTapAt()).
+static const int16_t CAL_GRID_X = 2;
+static const int16_t CAL_GRID_Y = 60;
+static const int16_t CAL_CELL_W = 45;
+static const int16_t CAL_CELL_H = 24;
+static const int16_t CAL_COLS = 7;
+static const int16_t CAL_ROWS = 6;
+
+// Calendar view state.
+static int16_t calYear = 0;
+static int16_t calMonth = 0;       // 1..12
+static int16_t calSelectedDay = 0;
+static bool calendarReady = false;
+
+// Manual-time draft.
+static struct tm timeSetDraft;
+
+// --- Local helpers (defined near their use, declared here for ordering) ---
+static int16_t utf8PixelWidth(const char *text);
+static void copyTruncatedUTF8(char *out, size_t outSize, const char *src, uint8_t maxPixels);
+static int16_t daysInMonth(int16_t year, int16_t month);
+static int16_t firstWeekdayOfMonth(int16_t year, int16_t month);
+static bool scheduleOnWeekday(int16_t weekday);
+static void normalizeTimeDraft();
 
 static const char *const WEEKDAY_CN[] = {"日","一","二","三","四","五","六"};
 
@@ -42,6 +103,12 @@ void drawStaticLayout() {
   drawTextUTF8(scheduleX + 22, 24, UI_FG, "信息");
   drawTextUTF8(scheduleX + 26, footerY + 23, UI_FG, "设置");
 
+  // Footer tap zones: label only, the zone itself is hit-tested (no box).
+  for (uint8_t i = 0; i < CLOCK_FOOTER_BUTTON_COUNT; i++) {
+    const TouchButton &b = CLOCK_FOOTER_BUTTONS[i];
+    drawTextUTF8(b.x + (b.w - utf8PixelWidth(b.label)) / 2, b.y + 23, UI_FG, b.label);
+  }
+
   drawFeaturePanels(true);
 }
 
@@ -50,45 +117,63 @@ void drawStaticLayout() {
 // =========================================================================== //
 
 void drawFeaturePanels(bool force) {
-  static char oldWeather[32] = "";
-  static char oldDetail[24] = "";
-  static char oldSchedule[40] = "";
+  static char oldSignature[160] = "";
 
   if (currentPage != PAGE_CLOCK) return;
-  if (!force && strcmp(oldWeather, weatherText) == 0 &&
-      strcmp(oldDetail, weatherDetail) == 0 &&
-      strcmp(oldSchedule, nextScheduleText) == 0) return;
 
-  strncpy(oldWeather, weatherText, sizeof(oldWeather) - 1); oldWeather[sizeof(oldWeather) - 1] = '\0';
-  strncpy(oldDetail, weatherDetail, sizeof(oldDetail) - 1); oldDetail[sizeof(oldDetail) - 1] = '\0';
-  strncpy(oldSchedule, nextScheduleText, sizeof(oldSchedule) - 1); oldSchedule[sizeof(oldSchedule) - 1] = '\0';
+  // A single signature for the whole column keeps the caching simple.
+  String sig = String(weatherText);
+  sig += '|'; sig += weatherDetail;
+  sig += '|'; sig += airText;
+  sig += '|'; sig += uvText;
+  sig += '|'; sig += sunText;
+  sig += '|'; sig += envSensorLine();
+  sig += '|'; sig += nextScheduleText;
 
-  int16_t x = tft.width() - 68;
-  tft.fillRect(x, 34, 66, 170, UI_BG);
+  if (!force && strcmp(oldSignature, sig.c_str()) == 0) return;
+  strncpy(oldSignature, sig.c_str(), sizeof(oldSignature) - 1);
+  oldSignature[sizeof(oldSignature) - 1] = '\0';
 
-  // Weather: split "晴 28°C" into name + temp
+  int16_t x = tft.width() - 68;  // 252
+  int16_t tx = x + 3;            // 255
+  tft.fillRect(x, 34, 68, 170, UI_BG);
+
+  // Weather: "晴 28°C" is shown as name + temperature on two lines.
   String weather(weatherText);
   int ws = weather.indexOf(' ');
   if (ws > 0) {
-    drawTextUTF8(x + 3, 52, UI_FG, weather.substring(0, ws).c_str());
-    drawTextUTF8(x + 3, 70, UI_FG, weather.substring(ws + 1).c_str());
+    drawTextUTF8(tx, 46, UI_FG, weather.substring(0, ws).c_str());
+    drawTextUTF8(tx, 63, UI_FG, weather.substring(ws + 1).c_str());
   } else {
-    drawTextUTF8(x + 3, 52, UI_FG, weatherText);
-  }
-  // Hi/Lo detail
-  if (weatherDetail[0] != '\0') {
-    drawTextUTF8(x + 3, 90, ILI9341_DARKGREY, weatherDetail);
+    drawTextUTF8(tx, 46, UI_FG, weatherText);
   }
 
-  // Next schedule
-  drawTextUTF8(x + 3, 112, ILI9341_DARKGREY, "下一项");
+  if (weatherDetail[0] != '\0') drawTextUTF8(tx, 80, ILI9341_DARKGREY, weatherDetail);
+  drawTextUTF8(tx, 97, ILI9341_DARKGREY, airText[0] ? airText : "空气 --");
+  if (uvText[0] != '\0') drawTextUTF8(tx, 114, ILI9341_DARKGREY, uvText);
+  if (sunText[0] != '\0') drawTextUTF8(tx, 131, ILI9341_DARKGREY, sunText);
+
+  // Indoor temperature + humidity (DHT, optional).
+  if (envSensorConfigured()) {
+    String indoor = "室内";
+    indoor += envSensorLine();
+    drawTextUTF8(tx, 148, ILI9341_DARKGREY, indoor.c_str());
+  } else {
+    drawTextUTF8(tx, 148, ILI9341_DARKGREY, "室内 未接");
+  }
+
+  // Next schedule: time on its own line, title truncated to the column width.
+  drawTextUTF8(tx, 165, ILI9341_DARKGREY, "下一项");
   String schedule(nextScheduleText);
   int ss = schedule.indexOf(' ');
   if (ss > 0) {
-    drawTextUTF8(x + 3, 132, UI_FG, schedule.substring(0, ss).c_str());
-    drawTextUTF8(x + 3, 152, UI_FG, schedule.substring(ss + 1).c_str());
+    char titleBuf[24];
+    copyTruncatedUTF8(titleBuf, sizeof(titleBuf), schedule.substring(ss + 1).c_str(), 60);
+    char lineBuf[32];
+    snprintf(lineBuf, sizeof(lineBuf), "%.5s %s", schedule.substring(0, ss).c_str(), titleBuf);
+    drawTextUTF8(tx, 182, UI_FG, lineBuf);
   } else {
-    drawTextUTF8(x + 3, 132, UI_FG, nextScheduleText);
+    drawTextUTF8(tx, 182, UI_FG, nextScheduleText);
   }
 }
 
@@ -160,8 +245,9 @@ void drawSettingsInfoRows(bool force) {
 
 void drawButton(const TouchButton &button) {
   drawThickRect(button.x, button.y, button.w, button.h, UI_FG);
-  // Vertically center the 12px font text in the button
-  drawTextUTF8(button.x + 34, button.y + button.h / 2 + 6, UI_FG, button.label);
+  // Center the label horizontally and sit it on the vertical middle.
+  int16_t tx = button.x + (button.w - utf8PixelWidth(button.label)) / 2;
+  drawTextUTF8(tx, button.y + button.h / 2 + 6, UI_FG, button.label);
 }
 
 // =========================================================================== //
@@ -413,6 +499,36 @@ void drawStatus(const char *status) {
 // Text rendering helpers
 // =========================================================================== //
 
+// Rough advance width of the 12px CJK font: half-width for ASCII, 12 for CJK.
+static int16_t utf8PixelWidth(const char *text) {
+  int16_t w = 0;
+  for (const unsigned char *p = (const unsigned char *)text; p && *p; ) {
+    if (*p < 0x80) {
+      w += 6;
+      p += 1;
+    } else {
+      w += 12;
+      p += 3;
+    }
+  }
+  return w;
+}
+
+// Copy at most maxPixels worth of characters, never splitting a UTF-8 sequence.
+static void copyTruncatedUTF8(char *out, size_t outSize, const char *src, uint8_t maxPixels) {
+  size_t o = 0;
+  int16_t w = 0;
+  for (const unsigned char *p = (const unsigned char *)src; p && *p && o + 4 < outSize; ) {
+    uint8_t len = (*p < 0x80) ? 1 : 3;
+    int16_t cw = (*p < 0x80) ? 6 : 12;
+    if (w + cw > maxPixels) break;
+    for (uint8_t i = 0; i < len && p[i] != 0; ++i) out[o++] = (char)p[i];
+    w += cw;
+    p += len;
+  }
+  out[o] = '\0';
+}
+
 void drawTextUTF8(int16_t x, int16_t y, uint16_t color, const char *text) {
   u8g2Fonts.setFont(u8g2_font_wqy12_t_gb2312a);
   u8g2Fonts.setForegroundColor(color);
@@ -570,8 +686,399 @@ void handleSettingsAction(ButtonAction action) {
       drawSettingsInfoRows(true);
       break;
 
+    case ACTION_TIME_SET:
+      showTimeSetPage();
+      break;
+
+    case ACTION_STATUS:
+      showStatusPage();
+      break;
+
+    case ACTION_CAL_OPEN:
+      showCalendarPage();
+      break;
+
     case ACTION_BACK:
       showClockPage();
       break;
   }
+}
+
+// =========================================================================== //
+// Month calendar page
+// =========================================================================== //
+
+static int16_t daysInMonth(int16_t year, int16_t month) {
+  static const uint8_t DAYS[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month < 1 || month > 12) return 30;
+  if (month == 2) {
+    bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    return leap ? 29 : 28;
+  }
+  return DAYS[month - 1];
+}
+
+// Weekday of the 1st of the month (0 = Sunday).
+static int16_t firstWeekdayOfMonth(int16_t year, int16_t month) {
+  struct tm t = {};
+  t.tm_year = year - 1900;
+  t.tm_mon = month - 1;
+  t.tm_mday = 1;
+  t.tm_hour = 12;  // noon avoids DST edge cases
+  t.tm_isdst = -1;
+  if (mktime(&t) == (time_t)-1) return 0;
+  return (int16_t)t.tm_wday;
+}
+
+// Any enabled schedule set for that weekday? (weekMask bit 0 = Sunday)
+static bool scheduleOnWeekday(int16_t weekday) {
+  for (uint8_t i = 0; i < 5; i++) {
+    if (schedules[i].enabled && (schedules[i].weekMask & (1 << weekday))) return true;
+  }
+  return false;
+}
+
+void showCalendarPage() {
+  struct tm now;
+  if (getLocalTime(&now, 50)) {
+    calYear = now.tm_year + 1900;
+    calMonth = now.tm_mon + 1;
+    calSelectedDay = now.tm_mday;
+    calendarReady = true;
+  } else {
+    calendarReady = false;
+  }
+  drawCalendarPage(true);
+}
+
+void drawCalendarPage(bool force) {
+  static int16_t lastYear = -1;
+  static int16_t lastMonth = -1;
+  static int16_t lastSel = -1;
+  if (!force && lastYear == calYear && lastMonth == calMonth && lastSel == calSelectedDay) return;
+  lastYear = calYear;
+  lastMonth = calMonth;
+  lastSel = calSelectedDay;
+
+  currentPage = PAGE_CALENDAR;
+  tft.setTextWrap(false);
+  tft.fillScreen(UI_BG);
+  drawThickHLine(0, 32, tft.width(), UI_FG);
+  drawTitleUTF8(10, 23, UI_FG, "月历");
+  for (uint8_t i = 0; i < CALENDAR_BUTTON_COUNT; i++) drawButton(CALENDAR_BUTTONS[i]);
+
+  if (!calendarReady) {
+    drawTextUTF8(10, 80, ILI9341_RED, "等待时间同步");
+    return;
+  }
+
+  char monthText[24];
+  snprintf(monthText, sizeof(monthText), "%d年%d月", calYear, calMonth);
+  drawTitleUTF8(96, 23, UI_FG, monthText);
+
+  // Weekday header
+  for (int16_t c = 0; c < CAL_COLS; c++) {
+    drawTextUTF8(CAL_GRID_X + c * CAL_CELL_W + 17, CAL_GRID_Y - 8, UI_FG, WEEKDAY_CN[c]);
+  }
+
+  // Day grid
+  int16_t startWeekday = firstWeekdayOfMonth(calYear, calMonth);
+  int16_t total = daysInMonth(calYear, calMonth);
+
+  struct tm now;
+  bool haveNow = getLocalTime(&now, 20);
+  int16_t todayYear = haveNow ? now.tm_year + 1900 : 0;
+  int16_t todayMonth = haveNow ? now.tm_mon + 1 : 0;
+  int16_t todayDay = haveNow ? now.tm_mday : 0;
+
+  for (int16_t cell = 0; cell < CAL_COLS * CAL_ROWS; cell++) {
+    int16_t day = cell - startWeekday + 1;
+    if (day < 1 || day > total) continue;
+
+    int16_t col = cell % CAL_COLS;
+    int16_t row = cell / CAL_COLS;
+    int16_t cx = CAL_GRID_X + col * CAL_CELL_W;
+    int16_t cy = CAL_GRID_Y + row * CAL_CELL_H;
+
+    bool isToday = (calYear == todayYear && calMonth == todayMonth && day == todayDay);
+    bool isSelected = (day == calSelectedDay);
+
+    uint16_t fg = UI_FG;
+    if (isToday) fg = ILI9341_RED;
+    else if (scheduleOnWeekday((int16_t)((startWeekday + day - 1) % 7))) fg = ILI9341_BLUE;
+
+    if (isSelected) {
+      tft.fillRect(cx + 2, cy + 2, CAL_CELL_W - 4, CAL_CELL_H - 4, UI_FG);
+    }
+
+    char num[4];
+    snprintf(num, sizeof(num), "%d", day);
+    tft.setTextColor(isSelected ? UI_BG : fg, isSelected ? UI_FG : UI_BG);
+    tft.setTextSize(2);
+    tft.setCursor(cx + (CAL_CELL_W - (int16_t)strlen(num) * 12) / 2, cy + 5);
+    tft.print(num);
+  }
+
+  // Selected day details: solar date, weekday and lunar date.
+  struct tm sel = {};
+  sel.tm_year = calYear - 1900;
+  sel.tm_mon = calMonth - 1;
+  sel.tm_mday = calSelectedDay;
+  sel.tm_hour = 12;
+  sel.tm_isdst = -1;
+  int16_t selWeekday = 0;
+  if (mktime(&sel) != (time_t)-1) selWeekday = (int16_t)sel.tm_wday;
+
+  char lunarBuf[20] = "";
+  LunarDate lunar;
+  if (solarToLunar(calYear, calMonth, calSelectedDay, lunar)) {
+    lunarMonthDayText(lunar, lunarBuf, sizeof(lunarBuf));
+  }
+
+  char info[64];
+  snprintf(info, sizeof(info), "%d月%d日 周%s %s", calMonth, calSelectedDay, WEEKDAY_CN[selWeekday], lunarBuf);
+  drawTextUTF8(6, 226, UI_FG, info);
+}
+
+// Called by the touch handler: select a day cell. Returns true when a day was hit.
+bool calendarTapAt(int16_t x, int16_t y) {
+  if (!calendarReady) return false;
+  if (x < CAL_GRID_X || y < CAL_GRID_Y) return false;
+
+  int16_t col = (x - CAL_GRID_X) / CAL_CELL_W;
+  int16_t row = (y - CAL_GRID_Y) / CAL_CELL_H;
+  if (col >= CAL_COLS || row >= CAL_ROWS) return false;
+
+  int16_t startWeekday = firstWeekdayOfMonth(calYear, calMonth);
+  int16_t day = row * CAL_COLS + col - startWeekday + 1;
+  if (day < 1 || day > daysInMonth(calYear, calMonth)) return false;
+
+  calSelectedDay = day;
+  drawCalendarPage(true);
+  return true;
+}
+
+void handleCalendarAction(ButtonAction action) {
+  switch (action) {
+    case ACTION_CAL_PREV:
+      calMonth--;
+      if (calMonth < 1) {
+        calMonth = 12;
+        calYear--;
+      }
+      drawCalendarPage(true);
+      break;
+
+    case ACTION_CAL_NEXT:
+      calMonth++;
+      if (calMonth > 12) {
+        calMonth = 1;
+        calYear++;
+      }
+      drawCalendarPage(true);
+      break;
+
+    case ACTION_BACK:
+      showClockPage();
+      break;
+
+    default:
+      break;
+  }
+}
+
+// =========================================================================== //
+// System status page (diagnostics)
+// =========================================================================== //
+
+void showStatusPage() {
+  currentPage = PAGE_STATUS;
+  lastSettingsRefresh = 0;
+  drawStatusPage(true);
+}
+
+void drawStatusPage(bool force) {
+  currentPage = PAGE_STATUS;
+
+  // Build every line first so an unchanged page can skip the redraw entirely
+  // (the uptime line only changes once a minute, but this runs every second).
+  char lines[11][72];
+  uint8_t used = 0;
+  bool online = (WiFi.status() == WL_CONNECTED);
+
+  snprintf(lines[used], sizeof(lines[0]), "固件 %s 协议 v%d", CLOCK_FIRMWARE_VERSION, CLOCK_PROTOCOL_VERSION);
+  used++;
+
+  if (online) snprintf(lines[used], sizeof(lines[0]), "IP %s", WiFi.localIP().toString().c_str());
+  else snprintf(lines[used], sizeof(lines[0]), "IP 未连接");
+  used++;
+
+  if (online) snprintf(lines[used], sizeof(lines[0]), "WiFi %s  %d dBm", WiFi.SSID().c_str(), (int)WiFi.RSSI());
+  else snprintf(lines[used], sizeof(lines[0]), "WiFi -");
+  used++;
+
+  unsigned long secs = millis() / 1000UL;
+  snprintf(lines[used], sizeof(lines[0]), "运行 %lu天 %02lu:%02lu",
+           secs / 86400UL, (secs % 86400UL) / 3600UL, (secs % 3600UL) / 60UL);
+  used++;
+
+  snprintf(lines[used], sizeof(lines[0]), "内存 空%uK 低%uK",
+           (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(ESP.getMinFreeHeap() / 1024));
+  used++;
+
+  snprintf(lines[used], sizeof(lines[0]), "启动 %lu 次 异常 %lu 次",
+           (unsigned long)bootCount, (unsigned long)crashCount);
+  used++;
+
+  snprintf(lines[used], sizeof(lines[0]), "上次重启 %s", lastResetText);
+  used++;
+
+  snprintf(lines[used], sizeof(lines[0]), "时间来源 %s", timeSourceText());
+  used++;
+
+  if (airAqi >= 0) snprintf(lines[used], sizeof(lines[0]), "空气 %s%d  %s", aqiLongName(airAqi), airAqi, pmText);
+  else snprintf(lines[used], sizeof(lines[0]), "空气 --");
+  used++;
+
+  if (envSensorConfigured()) {
+    snprintf(lines[used], sizeof(lines[0]), "室内 %s", envSensorLine());
+  } else {
+    snprintf(lines[used], sizeof(lines[0]), "室内 未接传感器");
+  }
+  used++;
+
+  if (lightSensorConfigured()) {
+    snprintf(lines[used], sizeof(lines[0]), "光感 %s  原始 %d  息屏 %s",
+             lightSensorLine(), lightSensorRaw(), deviceSettings.screenOff ? "开" : "关");
+  } else {
+    snprintf(lines[used], sizeof(lines[0]), "光感 未接线  息屏 %s", deviceSettings.screenOff ? "开" : "关");
+  }
+  used++;
+
+  // Signature of everything that is on screen.
+  String sig;
+  for (uint8_t i = 0; i < used; i++) {
+    sig += lines[i];
+    sig += '\n';
+  }
+  static char oldSig[768] = "";
+  if (!force && strcmp(oldSig, sig.c_str()) == 0) return;
+  strncpy(oldSig, sig.c_str(), sizeof(oldSig) - 1);
+  oldSig[sizeof(oldSig) - 1] = '\0';
+
+  tft.setTextWrap(false);
+  tft.fillScreen(UI_BG);
+  drawThickHLine(0, 32, tft.width(), UI_FG);
+  drawTitleUTF8(10, 23, UI_FG, "系统状态");
+  drawTextUTF8(228, 23, ILI9341_DARKGREY, "点击返回");
+
+  const int16_t step = 17;
+  int16_t y = 50;
+  for (uint8_t i = 0; i < used; i++) {
+    uint16_t color = UI_FG;
+    if (i == 1 && !online) color = ILI9341_RED;
+    if (i == 5 && crashCount > 0) color = ILI9341_RED;
+    drawTextUTF8(10, y, color, lines[i]);
+    y += step;
+  }
+}
+
+// =========================================================================== //
+// Manual time page
+// =========================================================================== //
+
+static void normalizeTimeDraft() {
+  int year = timeSetDraft.tm_year + 1900;
+  if (year < 2024) year = 2024;
+  if (year > 2099) year = 2099;
+  timeSetDraft.tm_year = year - 1900;
+  timeSetDraft.tm_isdst = -1;
+
+  // mktime() rolls over out-of-range fields (month 13 -> next January), which is
+  // exactly what the +/- buttons need.
+  time_t t = mktime(&timeSetDraft);
+  if (t <= 0) return;
+  struct tm fixed;
+  localtime_r(&t, &fixed);
+  timeSetDraft = fixed;
+}
+
+void showTimeSetPage() {
+  struct tm now;
+  if (getLocalTime(&now, 50)) {
+    timeSetDraft = now;
+  } else {
+    memset(&timeSetDraft, 0, sizeof(timeSetDraft));
+    timeSetDraft.tm_year = 2026 - 1900;
+    timeSetDraft.tm_mday = 1;
+  }
+  currentPage = PAGE_TIME_SET;
+  drawTimeSetPage(true);
+}
+
+void drawTimeSetPage(bool force) {
+  (void)force;
+  currentPage = PAGE_TIME_SET;
+  tft.setTextWrap(false);
+  tft.fillScreen(UI_BG);
+  drawThickHLine(0, 32, tft.width(), UI_FG);
+  drawTitleUTF8(10, 23, UI_FG, "调整时间");
+  drawTextUTF8(196, 23, ILI9341_DARKGREY, "保存后生效");
+
+  int16_t wd = timeSetDraft.tm_wday;
+  if (wd < 0 || wd > 6) wd = 0;
+
+  // Date (ASCII digits via the built-in font)
+  char dateBuf[16];
+  snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d",
+           timeSetDraft.tm_year + 1900, timeSetDraft.tm_mon + 1, timeSetDraft.tm_mday);
+  tft.setTextColor(UI_FG, UI_BG);
+  tft.setTextSize(2);
+  tft.setCursor(16, 46);
+  tft.print(dateBuf);
+
+  char weekBuf[12];
+  snprintf(weekBuf, sizeof(weekBuf), "周%s", WEEKDAY_CN[wd]);
+  drawTextUTF8(160, 60, ILI9341_DARKGREY, weekBuf);
+
+  // Time
+  char timeBuf[12];
+  snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", timeSetDraft.tm_hour, timeSetDraft.tm_min);
+  tft.setTextSize(4);
+  tft.setCursor(16, 76);
+  tft.print(timeBuf);
+
+  drawTextUTF8(16, 118, ILI9341_DARKGREY, "点下面按钮调整，最后点保存");
+
+  for (uint8_t i = 0; i < TIME_SET_BUTTON_COUNT; i++) drawButton(TIME_SET_BUTTONS[i]);
+}
+
+void handleTimeSetAction(ButtonAction action) {
+  switch (action) {
+    case TS_YEAR_DOWN:  timeSetDraft.tm_year--; break;
+    case TS_YEAR_UP:    timeSetDraft.tm_year++; break;
+    case TS_MONTH_DOWN: timeSetDraft.tm_mon--;  break;
+    case TS_MONTH_UP:   timeSetDraft.tm_mon++;  break;
+    case TS_DAY_DOWN:   timeSetDraft.tm_mday--; break;
+    case TS_DAY_UP:     timeSetDraft.tm_mday++; break;
+    case TS_HOUR_DOWN:  timeSetDraft.tm_hour--; break;
+    case TS_HOUR_UP:    timeSetDraft.tm_hour++; break;
+    case TS_MIN_DOWN:   timeSetDraft.tm_min--;  break;
+    case TS_MIN_UP:     timeSetDraft.tm_min++;  break;
+
+    case TS_SAVE:
+      applyManualTime(timeSetDraft);
+      showClockPage();
+      return;
+
+    case ACTION_BACK:
+      showClockPage();
+      return;
+
+    default:
+      return;
+  }
+
+  normalizeTimeDraft();
+  drawTimeSetPage(true);
 }

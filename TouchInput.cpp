@@ -154,6 +154,14 @@ void handleTouch() {
     touchTracking = true;
     touchStartPoint = point;
 
+    // A blanked screen swallows the first tap: it only wakes the display.
+    if (screenOffActive) {
+      wakeScreen();
+      touchTracking = false;
+      return;
+    }
+    wakeScreen();  // keep the screen alive while the user is interacting
+
     // Handle tap actions immediately
     if (currentPage == PAGE_CLOCK) {
       int16_t settingsX = tft.width() - 70;
@@ -162,6 +170,14 @@ void handleTouch() {
         touchTracking = false;
         showSettingsPage();
         return;
+      }
+      for (uint8_t i = 0; i < CLOCK_FOOTER_BUTTON_COUNT; i++) {
+        const TouchButton &btn = CLOCK_FOOTER_BUTTONS[i];
+        if (touchHitsRect(point, btn.x, btn.y, btn.w, btn.h)) {
+          touchTracking = false;
+          handleSettingsAction(btn.action);
+          return;
+        }
       }
     } else if (currentPage == PAGE_SETTINGS) {
       for (uint8_t i = 0; i < SETTINGS_BUTTON_COUNT; i++) {
@@ -172,6 +188,38 @@ void handleTouch() {
           return;
         }
       }
+    } else if (currentPage == PAGE_CALENDAR) {
+      for (uint8_t i = 0; i < CALENDAR_BUTTON_COUNT; i++) {
+        const TouchButton &btn = CALENDAR_BUTTONS[i];
+        if (touchHitsRect(point, btn.x, btn.y, btn.w, btn.h)) {
+          touchTracking = false;
+          handleCalendarAction(btn.action);
+          return;
+        }
+      }
+      // Otherwise treat it as a day cell selection.
+      int16_t sx = 0;
+      int16_t sy = 0;
+      if (activeTouchTransform >= 0 &&
+          mapTouchCandidate(point, (uint8_t)activeTouchTransform, &sx, &sy) &&
+          calendarTapAt(sx, sy)) {
+        touchTracking = false;
+        return;
+      }
+    } else if (currentPage == PAGE_TIME_SET) {
+      for (uint8_t i = 0; i < TIME_SET_BUTTON_COUNT; i++) {
+        const TouchButton &btn = TIME_SET_BUTTONS[i];
+        if (touchHitsRect(point, btn.x, btn.y, btn.w, btn.h)) {
+          touchTracking = false;
+          handleTimeSetAction(btn.action);
+          return;
+        }
+      }
+    } else if (currentPage == PAGE_STATUS) {
+      // Any tap on the diagnostics page goes back to the clock.
+      touchTracking = false;
+      showClockPage();
+      return;
     } else if (currentPage == PAGE_WEB) {
       // Any tap on the web page exits back to the clock
       touchTracking = false;

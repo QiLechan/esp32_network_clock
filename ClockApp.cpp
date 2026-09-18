@@ -1,6 +1,12 @@
 #include "ClockApp.h"
 #include "ClockAppInternal.h"
 
+// --- Forward declarations for file-local helpers (defined at the bottom) ---
+static void setupWatchdog();
+static void setWatchdogEnabled(bool on);
+static void maintainWifi();
+static void redrawCurrentPage();
+
 const char *PROV_SERVICE_NAME = "ESP32_CLOCK";
 const char *BLE_PROV_SERVICE_UUID = "7b6a1000-4a6b-4f3b-9b8f-2f8f1f3a0001";
 const char *BLE_PROV_WIFI_CHAR_UUID = "7b6a1001-4a6b-4f3b-9b8f-2f8f1f3a0001";
@@ -48,11 +54,16 @@ char activeProvisionPassword[65] = "";
 volatile bool pendingStatus = false;
 portMUX_TYPE statusMux = portMUX_INITIALIZER_UNLOCKED;
 
+// --- Reliability state (2026-09) ---
+static bool watchdogArmed = false;
+static uint8_t wifiRetryCount = 0;
+static unsigned long lastWifiRetry = 0;
+static unsigned long screenWakeHoldUntil = 0;  // user just woke the screen
+
 void appSetup() {
   Serial.begin(115200);
   delay(200);
-  Serial.print("Reset reason: ");
-  Serial.println(resetReasonText(esp_reset_reason()));
+  recordBootInfo();
 
   SPI.begin(13, 12, 11);
 
@@ -70,8 +81,19 @@ void appSetup() {
   loadFeatureSettings();
   loadSchedules();
 
+  // Apply the timezone before restoring the clock so local time is correct.
+  setenv("TZ", deviceSettings.timezone, 1);
+  tzset();
+
+  sensorsSetup();
+  backlightSetup();
+  setupWatchdog();
+
+  bool restored = restoreTimeSnapshot();
+  if (restored) clockState = TIME_READY;
+
   drawStaticLayout();
-  drawStatus("联网中");
+  drawStatus(restored ? "离线时间" : "联网中");
 
   WiFi.mode(WIFI_STA);
   WiFi.onEvent(handleWifiEvent);
@@ -92,11 +114,19 @@ void appSetup() {
   }
 
   wifiConnectStartedAt = millis();
+  lastWifiRetry = millis();
 }
 
 void appLoop() {
+  // The watchdog is suspended while the web server runs: an OTA upload blocks
+  // the loop task for far longer than the timeout on purpose.
+  setWatchdogEnabled(webMode == WEB_OFF);
+  if (watchdogArmed) esp_task_wdt_reset();
+
   flushStatus();
   processPendingBleCredentials();
+  maintainWifi();
+  sensorsLoop();
 
   if (provisioningWifiAttemptActive && millis() - provisioningWifiAttemptStartedAt >= 20000) {
     provisioningWifiAttemptActive = false;
@@ -116,6 +146,7 @@ void appLoop() {
     lastSyncCheck = millis();
     if (isTimeSynced()) {
       clockState = TIME_READY;
+      markTimeSynced();
       drawStatus("已同步");
       if (currentPage == PAGE_CLOCK) {
         drawClock(true);
@@ -125,12 +156,17 @@ void appLoop() {
 
   if (clockState == TIME_READY && millis() - lastClockDraw >= 1000) {
     lastClockDraw = millis();
+    updateScreenOff();
+    updateTimePersistence();
+
     if (currentPage == PAGE_CLOCK) {
-      drawClock(false);
       updateScheduleState();
       updateBrightness();
       updateWeather();
-      drawFeaturePanels(false);
+      if (!screenOffActive) {
+        drawClock(false);
+        drawFeaturePanels(false);
+      }
     }
     // Check night-mode theme roughly every minute.
     if (millis() - lastThemeCheck >= 60000) {
@@ -139,9 +175,15 @@ void appLoop() {
     }
   }
 
-  if (currentPage == PAGE_SETTINGS && millis() - lastSettingsRefresh >= 1000) {
-    lastSettingsRefresh = millis();
-    drawSettingsInfoRows(false);
+  if (millis() - lastSettingsRefresh >= 1000) {
+    if (currentPage == PAGE_SETTINGS) {
+      lastSettingsRefresh = millis();
+      drawSettingsInfoRows(false);
+    } else if (currentPage == PAGE_STATUS || currentPage == PAGE_CALENDAR) {
+      lastSettingsRefresh = millis();
+      if (currentPage == PAGE_STATUS) drawStatusPage(false);
+      else drawCalendarPage(false);
+    }
   }
 
   webModeLoop();
@@ -199,7 +241,15 @@ const char *resetReasonText(esp_reset_reason_t reason) {
 void applyNightTheme() {
   struct tm now;
   if (!getLocalTime(&now, 5)) return;
+
   bool should = isNightHour(now.tm_hour);
+
+  // Optional: treat a dark room as night even during the day.
+  int ambient = lightSensorPercent();
+  if (deviceSettings.lightDarkTheme && ambient >= 0 && ambient < 15) {
+    should = true;
+  }
+
   if (should == uiDark) return;  // no change needed
   uiDark = should;
   if (should) {
@@ -210,12 +260,142 @@ void applyNightTheme() {
     UI_FG = ILI9341_BLACK;
   }
   // Force a full redraw so the new colors take effect immediately.
-  if (currentPage == PAGE_CLOCK) {
-    lastTimeText[0] = '\0';
-    lastDateText[0] = '\0';
-    drawStaticLayout();
-    if (clockState == TIME_READY) drawClock(true);
-  } else if (currentPage == PAGE_SETTINGS) {
-    drawSettingsPage(true);
+  redrawCurrentPage();
+}
+
+// =========================================================================== //
+// Watchdog
+// =========================================================================== //
+
+static void setupWatchdog() {
+#if CLOCK_ENABLE_WDT
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t cfg;
+  cfg.timeout_ms = CLOCK_WDT_TIMEOUT_MS;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;
+  if (esp_task_wdt_init(&cfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_reconfigure(&cfg);
   }
+#else
+  esp_task_wdt_init(CLOCK_WDT_TIMEOUT_MS / 1000, true);
+#endif
+  setWatchdogEnabled(true);
+  Serial.print("Watchdog armed: ");
+  Serial.print(CLOCK_WDT_TIMEOUT_MS);
+  Serial.println(" ms");
+#else
+  Serial.println("Watchdog disabled by CLOCK_ENABLE_WDT");
+#endif
+}
+
+static void setWatchdogEnabled(bool on) {
+#if CLOCK_ENABLE_WDT
+  if (on == watchdogArmed) return;
+  if (on) {
+    esp_task_wdt_add(NULL);
+  } else {
+    esp_task_wdt_delete(NULL);
+  }
+  watchdogArmed = on;
+#else
+  (void)on;
+#endif
+}
+
+// =========================================================================== //
+// Wi-Fi recovery — reconnect, then re-begin, then restart the whole stack
+// =========================================================================== //
+
+static void maintainWifi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiRetryCount = 0;
+    return;
+  }
+  if (webMode != WEB_OFF) return;             // never fight the config portal
+  if (provisioningWifiAttemptActive) return;  // a fresh attempt is in flight
+  if (millis() - lastWifiRetry < CLOCK_WIFI_RETRY_MS) return;
+
+  lastWifiRetry = millis();
+  wifiRetryCount++;
+
+  if (wifiRetryCount < CLOCK_WIFI_REBEGIN_AFTER) {
+    WiFi.reconnect();
+    queueStatus("重连WiFi");
+  } else if (wifiRetryCount < CLOCK_WIFI_RESTACK_AFTER) {
+    WiFi.disconnect();
+    delay(50);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin();
+    queueStatus("重启WiFi");
+  } else {
+    WiFi.mode(WIFI_OFF);
+    delay(100);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin();
+    wifiRetryCount = 0;
+    queueStatus("重置网络");
+  }
+}
+
+// =========================================================================== //
+// Deep-night screen blanking
+// =========================================================================== //
+
+static void redrawCurrentPage() {
+  switch (currentPage) {
+    case PAGE_SETTINGS:
+      drawSettingsPage(true);
+      break;
+    case PAGE_CALENDAR:
+      drawCalendarPage(true);
+      break;
+    case PAGE_STATUS:
+      drawStatusPage(true);
+      break;
+    case PAGE_TIME_SET:
+      drawTimeSetPage(true);
+      break;
+    case PAGE_WEB:
+      drawWebModePage();
+      break;
+    default:
+      lastTimeText[0] = '\0';
+      lastDateText[0] = '\0';
+      drawStaticLayout();
+      if (clockState == TIME_READY) drawClock(true);
+      break;
+  }
+}
+
+void updateScreenOff() {
+  if (webMode != WEB_OFF) return;  // the config page must stay readable
+
+  bool want = false;
+  struct tm now;
+  if (deviceSettings.screenOff && getLocalTime(&now, 5)) {
+    uint8_t s = deviceSettings.screenOffStart;
+    uint8_t e = deviceSettings.screenOffEnd;
+    uint8_t h = now.tm_hour;
+    if (s != e) want = (s < e) ? (h >= s && h < e) : (h >= s || h < e);
+  }
+  // A recent touch keeps the screen alive for a minute.
+  if (want && (int32_t)(millis() - screenWakeHoldUntil) < 0) want = false;
+
+  if (want == screenOffActive) return;
+  screenOffActive = want;
+  if (want) {
+    tft.fillScreen(ILI9341_BLACK);
+  } else {
+    redrawCurrentPage();
+  }
+  updateBrightness();
+}
+
+void wakeScreen() {
+  screenWakeHoldUntil = millis() + 60000UL;
+  if (!screenOffActive) return;
+  screenOffActive = false;
+  redrawCurrentPage();
+  updateBrightness();
 }
