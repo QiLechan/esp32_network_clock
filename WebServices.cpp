@@ -38,7 +38,7 @@ static String configPageHtml() {
   html += "<tr><td>空气质量</td><td>" + String(airText) + "（" + String(aqiLongName(airAqi)) + "）</td></tr>";
   html += "<tr><td>PM2.5 / 紫外线</td><td>" + String(pmText) + " / " + String(uvText) + "</td></tr>";
   html += "<tr><td>日出 / 日落</td><td>" + String(sunText) + " / " + String(sunsetText) + "</td></tr>";
-  html += "<tr><td>室内温湿度</td><td>" + String(envSensorLine()) + "</td></tr>";
+  html += "<tr><td>室内温湿度</td><td>" + String(envSensorLine()) + "（" + String(envSensorDiagLine()) + "）</td></tr>";
   html += "<tr><td>环境光</td><td>" + String(lightSensorLine()) + "（原始值 " + String(lightSensorRaw()) + "）</td></tr>";
   html += "<tr><td>深夜息屏</td><td>" + String(deviceSettings.screenOff ? "开 " : "关 ") +
           String(deviceSettings.screenOffStart) + ":00 - " + String(deviceSettings.screenOffEnd) + ":00</td></tr>";

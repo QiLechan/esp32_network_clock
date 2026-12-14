@@ -1,11 +1,13 @@
 #include "ClockApp.h"
 #include "ClockAppInternal.h"
+#include <esp_sntp.h>
 
 // --- Forward declarations for file-local helpers (defined at the bottom) ---
 static void setupWatchdog();
 static void setWatchdogEnabled(bool on);
 static void maintainWifi();
 static void redrawCurrentPage();
+static bool ntpSyncCompleted();
 
 const char *PROV_SERVICE_NAME = "ESP32_CLOCK";
 const char *BLE_PROV_SERVICE_UUID = "7b6a1000-4a6b-4f3b-9b8f-2f8f1f3a0001";
@@ -34,6 +36,7 @@ UiPage currentPage = PAGE_CLOCK;
 bool timeConfigured = false;
 bool provisioningStarted = false;
 bool pendingBleCredentials = false;
+bool wifiCredentialsKnown = false;
 bool provisioningWifiAttemptActive = false;
 unsigned long provisioningWifiAttemptStartedAt = 0;
 BLECharacteristic *provisioningWifiCharacteristic = nullptr;
@@ -59,24 +62,40 @@ static bool watchdogArmed = false;
 static uint8_t wifiRetryCount = 0;
 static unsigned long lastWifiRetry = 0;
 static unsigned long screenWakeHoldUntil = 0;  // user just woke the screen
+// A re-sync for a clock that already shows a valid time runs in the background:
+// clockState stays TIME_READY so the face keeps ticking, and only a confirmed
+// NTP answer flips the status text to 已同步.
+static bool backgroundTimeSync = false;
+static unsigned long backgroundTimeSyncStartedAt = 0;
 
 void appSetup() {
   Serial.begin(115200);
-  delay(200);
-  recordBootInfo();
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+  // With no serial monitor attached the USB CDC host never drains our TX ring,
+  // and every Serial.print() would block for the full TX timeout (100 ms per
+  // byte). The boot log alone was enough to freeze the panel on a white screen
+  // for tens of seconds and then trip the task watchdog. A zero timeout drops
+  // the bytes instead of stalling the boot path.
+  Serial.setTxTimeoutMs(0);
+#endif
+  delay(200);  // give the USB host a moment to enumerate before the banner
+
+  // Park both shared-SPI chip selects high *before* the bus is initialised,
+  // otherwise a floating CS can answer for the panel during cold boot.
+  pinMode(TFT_CS, OUTPUT);
+  digitalWrite(TFT_CS, HIGH);
+  pinMode(TOUCH_CS, OUTPUT);
+  digitalWrite(TOUCH_CS, HIGH);
 
   SPI.begin(13, 12, 11);
 
   tft.begin();
   tft.setRotation(1);
-  tft.fillScreen(UI_BG);
+  // No fillScreen() here: drawStaticLayout() clears the panel exactly once, so
+  // boot never shows an extra all-white frame before the layout appears.
   u8g2Fonts.begin(tft);
   u8g2Fonts.setFontMode(1);
   u8g2Fonts.setFontDirection(0);
-
-  touch.begin();
-  touch.setRotation(1);
-  loadTouchCalibration();
 
   loadFeatureSettings();
   loadSchedules();
@@ -85,17 +104,42 @@ void appSetup() {
   setenv("TZ", deviceSettings.timezone, 1);
   tzset();
 
+  bool restored = restoreTimeSnapshot();
+  if (restored) clockState = TIME_READY;
+
+  // First paint as early as possible: the layout and, when a snapshot exists,
+  // the running clock are on screen before touch, sensors and Wi-Fi start up.
+  drawStaticLayout();
+  drawStatus(restored ? "离线时间" : "联网中");
+  if (restored) {
+    drawClock(true);  // don't wait for the first appLoop() tick
+  } else {
+    drawClockPlaceholder("正在联网同步时间...");
+  }
+
+  // Diagnostics after the first frame: the non-blocking TX timeout above means
+  // these prints can no longer hold the boot path hostage.
+  recordBootInfo();
+  boardInfoPrint();
+
+  touch.begin();
+  touch.setRotation(1);
+  loadTouchCalibration();
+
   sensorsSetup();
   backlightSetup();
   setupWatchdog();
 
-  bool restored = restoreTimeSnapshot();
-  if (restored) clockState = TIME_READY;
-
-  drawStaticLayout();
-  drawStatus(restored ? "离线时间" : "联网中");
+  // Stagger the radio behind the first frame and the peripheral init. On
+  // battery the panel/SPI current pulse and the Wi-Fi power-up burst used to
+  // overlap; the supply sag then tripped the hardware brownout detector. This
+  // only shifts the peak in time - the BOD itself stays enabled.
+  if (CLOCK_WIFI_BOOT_DELAY_MS > 0) {
+    delay(CLOCK_WIFI_BOOT_DELAY_MS);
+  }
 
   WiFi.mode(WIFI_STA);
+  applyWifiRadioProfile();
   WiFi.onEvent(handleWifiEvent);
   WiFi.setAutoReconnect(true);
 
@@ -103,6 +147,8 @@ void appSetup() {
   String savedSsid = preferences.getString("ssid", "");
   String savedPassword = preferences.getString("password", "");
   preferences.end();
+
+  wifiCredentialsKnown = (savedSsid.length() > 0) || (strlen(WIFI_SSID) > 0);
 
   if (savedSsid.length() > 0) {
     // Always prefer the last network that successfully obtained an IP.
@@ -112,6 +158,19 @@ void appSetup() {
   } else {
     WiFi.begin();
   }
+
+  // WiFi.begin() only starts the association and does not touch the radio
+  // profile (checked against the Arduino-ESP32 3.3.10 WiFiSTA source), so this
+  // read-after-begin proves what the link actually runs with. Re-assert only if
+  // a future core ever restored the default 19.5 dBm.
+  if (WiFi.getTxPower() != CLOCK_WIFI_TX_POWER) {
+    applyWifiRadioProfile();
+  }
+  int txPower = (int)WiFi.getTxPower();
+  wifi_ps_type_t sleepMode = WiFi.getSleep();
+  Serial.printf("WiFi radio: TX power=%d (= %d.%02d dBm), sleep=%d (%s)\n",
+                txPower, txPower / 4, (txPower & 3) * 25, (int)sleepMode,
+                sleepMode == WIFI_PS_NONE ? "off" : "modem");
 
   wifiConnectStartedAt = millis();
   lastWifiRetry = millis();
@@ -134,7 +193,13 @@ void appLoop() {
     queueStatus("WiFi连接失败");
   }
 
-  if (WiFi.status() != WL_CONNECTED && !provisioningStarted && millis() - wifiConnectStartedAt >= 8000) {
+  // With known credentials the automatic BLE fallback waits longer, so a slow
+  // association is never overlapped by the BLE radio's start-up current peak.
+  // The manual "重新配网" entry point calls startProvisioning() directly, so a
+  // user tap still starts BLE immediately.
+  unsigned long provisioningDelay = wifiCredentialsKnown ? CLOCK_BLE_PROV_DELAY_WITH_CRED_MS
+                                                         : CLOCK_BLE_PROV_DELAY_NO_CRED_MS;
+  if (WiFi.status() != WL_CONNECTED && !provisioningStarted && millis() - wifiConnectStartedAt >= provisioningDelay) {
     startProvisioning();
   }
 
@@ -142,15 +207,25 @@ void appLoop() {
     startTimeSync();
   }
 
-  if (clockState == SYNCING_TIME && millis() - lastSyncCheck >= 1000) {
+  // The initial sync holds the boot placeholder until a real time arrives; a
+  // background re-sync must not stop a clock that is already running.
+  if ((clockState == SYNCING_TIME || backgroundTimeSync) && millis() - lastSyncCheck >= 1000) {
     lastSyncCheck = millis();
-    if (isTimeSynced()) {
+
+    bool synced = (clockState == SYNCING_TIME) ? isTimeSynced() : ntpSyncCompleted();
+    if (synced) {
+      backgroundTimeSync = false;
       clockState = TIME_READY;
       markTimeSynced();
       drawStatus("已同步");
       if (currentPage == PAGE_CLOCK) {
         drawClock(true);
       }
+    } else if (backgroundTimeSync && millis() - backgroundTimeSyncStartedAt >= 20000) {
+      // NTP never answered: the restored/manual time keeps running, so stop
+      // claiming a sync instead of leaving 同步中 on the footer forever.
+      backgroundTimeSync = false;
+      drawStatus("离线时间");
     }
   }
 
@@ -194,12 +269,27 @@ void appLoop() {
 
 void startTimeSync() {
   timeConfigured = true;
-  clockState = SYNCING_TIME;
   lastSyncCheck = 0;
   drawStatus("同步中");
 
   configTzTime(deviceSettings.timezone, NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
   Serial.println("NTP time sync requested");
+
+  if (clockState == TIME_READY) {
+    // A valid time is already on screen (snapshot, manual set or an earlier
+    // sync): keep the face running and let this request finish in background.
+    backgroundTimeSync = true;
+    backgroundTimeSyncStartedAt = millis();
+  } else {
+    clockState = SYNCING_TIME;
+  }
+}
+
+// True only once lwIP's SNTP client has actually accepted a server answer.
+// isTimeSynced() alone is not enough here: a restored snapshot already has a
+// valid year, so it would report success before the network answered.
+static bool ntpSyncCompleted() {
+  return sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
 }
 
 bool isTimeSynced() {
@@ -274,7 +364,13 @@ static void setupWatchdog() {
   cfg.timeout_ms = CLOCK_WDT_TIMEOUT_MS;
   cfg.idle_core_mask = 0;
   cfg.trigger_panic = true;
-  if (esp_task_wdt_init(&cfg) == ESP_ERR_INVALID_STATE) {
+  // The Arduino core already initialises the TWDT during startup, so calling
+  // esp_task_wdt_init() first would emit a red "TWDT already initialized"
+  // error before falling through to the reconfigure. esp_task_wdt_status() is
+  // a silent query, so use it to pick the correct call.
+  if (esp_task_wdt_status(NULL) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&cfg);
+  } else {
     esp_task_wdt_reconfigure(&cfg);
   }
 #else
@@ -304,6 +400,33 @@ static void setWatchdogEnabled(bool on) {
 }
 
 // =========================================================================== //
+// Wi-Fi radio profile - cut the transmit peak and enable modem sleep
+// =========================================================================== //
+
+void applyWifiRadioProfile() {
+  // Call this *after* WiFi.mode(WIFI_STA) has started the driver (the core
+  // refuses setTxPower() while neither STA nor AP is up) and *before*
+  // WiFi.begin(), so even the association burst runs at the reduced power.
+  //
+  // On Arduino-ESP32 3.3.10 the "STA started" bit is set asynchronously by the
+  // network event task, so the first call right after WiFi.mode(WIFI_STA) can
+  // still return false even though the driver is already up. Retry and check
+  // the read-back value, instead of silently leaving the radio at the default
+  // 19.5 dBm; the read-back check in appSetup() is the outer safety net.
+  bool powerOk = false;
+  for (uint8_t attempt = 0; attempt < 15 && !powerOk; ++attempt) {
+    powerOk = WiFi.setTxPower(CLOCK_WIFI_TX_POWER) && WiFi.getTxPower() == CLOCK_WIFI_TX_POWER;
+    if (!powerOk) {
+      delay(20);
+    }
+  }
+  bool sleepOk = WiFi.setSleep(true);
+  if (!powerOk || !sleepOk) {
+    Serial.printf("WiFi radio profile failed: setTxPower=%d setSleep=%d\n", powerOk, sleepOk);
+  }
+}
+
+// =========================================================================== //
 // Wi-Fi recovery — reconnect, then re-begin, then restart the whole stack
 // =========================================================================== //
 
@@ -326,12 +449,14 @@ static void maintainWifi() {
     WiFi.disconnect();
     delay(50);
     WiFi.mode(WIFI_STA);
+    applyWifiRadioProfile();
     WiFi.begin();
     queueStatus("重启WiFi");
   } else {
     WiFi.mode(WIFI_OFF);
     delay(100);
     WiFi.mode(WIFI_STA);
+    applyWifiRadioProfile();
     WiFi.begin();
     wifiRetryCount = 0;
     queueStatus("重置网络");
@@ -363,7 +488,11 @@ static void redrawCurrentPage() {
       lastTimeText[0] = '\0';
       lastDateText[0] = '\0';
       drawStaticLayout();
-      if (clockState == TIME_READY) drawClock(true);
+      if (clockState == TIME_READY) {
+        drawClock(true);
+      } else {
+        drawClockPlaceholder("正在联网同步时间...");
+      }
       break;
   }
 }

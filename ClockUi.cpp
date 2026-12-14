@@ -259,11 +259,32 @@ void drawClockMinimal(struct tm &t, bool force);
 void drawClockLarge(struct tm &t, bool force);
 void drawClockAnalog(struct tm &t, bool force);
 
+// Set while the "waiting for the network" hint occupies the clock pane; the
+// first real time clears it so it cannot linger under a drawn face.
+static bool clockPlaceholderVisible = false;
+
+void drawClockPlaceholder(const char *text) {
+  // Only the main clock pane (below the header rule, above the date row): the
+  // side panel and footer keep whatever drawStaticLayout()/drawStatus() drew.
+  tft.fillRect(0, 34, 250, 116, UI_BG);
+
+  int16_t width = utf8PixelWidth(text);
+  int16_t x = (250 - width) / 2;
+  if (x < 6) x = 6;
+  drawTextUTF8(x, 100, UI_FG, text);
+  clockPlaceholderVisible = true;
+}
+
 void drawClock(bool force) {
   struct tm timeInfo;
   if (!getLocalTime(&timeInfo, 100)) {
     drawStatus("等时间");
     return;
+  }
+
+  if (clockPlaceholderVisible) {
+    tft.fillRect(0, 34, 250, 116, UI_BG);
+    clockPlaceholderVisible = false;
   }
 
   switch (deviceSettings.face) {
@@ -604,7 +625,11 @@ void showClockPage() {
   lastStatusText[0] = '\0';
   drawStaticLayout();
   drawStatus(statusCopy);
-  if (clockState == TIME_READY) drawClock(true);
+  if (clockState == TIME_READY) {
+    drawClock(true);
+  } else {
+    drawClockPlaceholder("正在联网同步时间...");
+  }
 }
 
 void showWebModePage() {
@@ -941,7 +966,7 @@ void drawStatusPage(bool force) {
   used++;
 
   if (envSensorConfigured()) {
-    snprintf(lines[used], sizeof(lines[0]), "室内 %s", envSensorLine());
+    snprintf(lines[used], sizeof(lines[0]), "室内 %s  %s", envSensorLine(), envSensorDiagLine());
   } else {
     snprintf(lines[used], sizeof(lines[0]), "室内 未接传感器");
   }
@@ -1068,6 +1093,9 @@ void handleTimeSetAction(ButtonAction action) {
 
     case TS_SAVE:
       applyManualTime(timeSetDraft);
+      // A manually set clock is usable on its own: stop showing the network
+      // placeholder and let the face run even while offline.
+      if (isTimeSynced()) clockState = TIME_READY;
       showClockPage();
       return;
 

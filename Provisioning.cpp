@@ -133,7 +133,9 @@ void processPendingBleCredentials() {
   }
 
   timeConfigured = false;
-  clockState = WAITING_FOR_WIFI;
+  // Keep a clock that already has a valid time on screen while the new
+  // credentials connect; only fall back when there is nothing to show yet.
+  if (clockState != TIME_READY) clockState = WAITING_FOR_WIFI;
   drawStatus("新WiFi");
   Serial.print("Connecting to WiFi SSID: ");
   Serial.println(ssid);
@@ -141,6 +143,7 @@ void processPendingBleCredentials() {
   WiFi.disconnect(true, true);
   delay(200);
   WiFi.mode(WIFI_STA);
+  applyWifiRadioProfile();
   strncpy(activeProvisionSsid, ssid, sizeof(activeProvisionSsid) - 1);
   activeProvisionSsid[sizeof(activeProvisionSsid) - 1] = '\0';
   strncpy(activeProvisionPassword, password, sizeof(activeProvisionPassword) - 1);
@@ -173,9 +176,14 @@ void handleWifiEvent(arduino_event_t *event) {
         preferences.putString("ssid", activeProvisionSsid);
         preferences.putString("password", activeProvisionPassword);
         preferences.end();
+        // A network that just proved usable now counts as "known", so the next
+        // boot waits the longer BLE fallback instead of the 8 s fresh-board one.
+        wifiCredentialsKnown = true;
         notifyProvisionStatus("WIFI_CONNECTED");
       }
-      clockState = SYNCING_TIME;
+      // Do not freeze a clock that already has a valid time: appLoop() issues
+      // the NTP request in the background and keeps TIME_READY meanwhile.
+      if (clockState != TIME_READY) clockState = SYNCING_TIME;
       queueStatus("同步中");
       Serial.print("IP address: ");
       Serial.println(WiFi.localIP());
@@ -183,7 +191,9 @@ void handleWifiEvent(arduino_event_t *event) {
 
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       timeConfigured = false;
-      clockState = WAITING_FOR_WIFI;
+      // A restored/manual/NTP time stays valid offline, so the face must keep
+      // ticking instead of dropping into WAITING_FOR_WIFI and freezing.
+      if (clockState != TIME_READY) clockState = WAITING_FOR_WIFI;
       queueStatus(provisioningStarted ? "配网中" : "WiFi断开");
       Serial.println("WiFi disconnected");
       break;
@@ -199,11 +209,13 @@ void clearSavedWifiAndProvision() {
   preferences.remove("password");
   preferences.end();
 
+  wifiCredentialsKnown = false;
   timeConfigured = false;
-  clockState = WAITING_FOR_WIFI;
+  if (clockState != TIME_READY) clockState = WAITING_FOR_WIFI;
   WiFi.disconnect(true, true);
   delay(200);
   WiFi.mode(WIFI_STA);
+  applyWifiRadioProfile();
   drawStatus("WiFi已清除");
   startProvisioning();
   drawSettingsInfoRows(true);

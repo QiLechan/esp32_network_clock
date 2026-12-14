@@ -55,9 +55,22 @@
 #endif
 
 // ---- Indoor temperature / humidity sensor (DHT11 or DHT22) ----------------
-// Wired: DHT11 data on GPIO18.
-// Requires "DHT sensor library" + "Adafruit Unified Sensor" from the Library
-// Manager — <DHT.h> is only included when the type below is not 0.
+// Wired: data on GPIO18. 0 = not wired, 11 = DHT11, 22 = DHT22.
+// Both types are bit-banged in Sensors.cpp — no external library — so a failed
+// read can report *why* it failed (idle-low / no-response / timing / checksum)
+// instead of just handing back NAN. Needs a 4.7k~10k pull-up between VCC and
+// the data line, and the module must be powered: DHT11 modules often refuse to
+// run off 3.3 V.
+//
+// !! PIN NUMBER IS CHIP DEPENDENT !!
+// On ESP32-C5, GPIO16..GPIO22 belong to the SPI0/1 flash+PSRAM bus: they are
+// NOT free GPIOs, and a sensor on 18 can never answer. The firmware prints the
+// detected chip model at boot and digitalPinProblem() refuses to blame the
+// sensor when the pin is reserved — watch the serial log before rewiring.
+//   ESP32-C5  usable: GPIO0..15, GPIO23..28   (16..22 = flash, avoid)
+//   ESP32-C6  usable: GPIO0..23               (24..30 = flash, avoid)
+//   ESP32-C3  usable: GPIO0..10, 18..21       (11..17 = flash, avoid)
+//   ESP32-S3  usable: GPIO0..21, 33..48       (26..32 = flash/PSRAM)
 #ifndef ENV_SENSOR_TYPE
 #define ENV_SENSOR_TYPE 11
 #endif
@@ -66,17 +79,18 @@
 #endif
 
 // ---- Ambient light sensor (photoresistor module, analog output) ----------
-// The AO pin MUST land on an ADC1 GPIO. Only these pins can measure analog
-// voltage at all:
-//   ADC1 -> GPIO32, GPIO33, GPIO34, GPIO35, GPIO36, GPIO39   <- use these
-//   ADC2 -> GPIO0, 2, 4, 5, 12..15, 25..27  (dead while WiFi is on)
-// GPIO17, where the module was originally planned, has NO ADC function at all,
-// and this board does not break out GPIO34 either — GPIO35 is the one that is
-// available, so the AO wire goes there and the firmware expects it there.
-// Feed the module from 3.3 V only: its AO output must never exceed 3.3 V.
-// -1 = not wired (feature disabled).
+// The AO pin MUST land on an ADC1 GPIO. This board is an ESP32-S3 with 8 MB
+// PSRAM, where ADC1 is GPIO1..GPIO10 (ADC1 channel = pin - 1); only those pins
+// can measure an analog voltage at all:
+//   ADC1 -> GPIO1..GPIO10   <- use these (GPIO5 = ADC1_CH4 on this build)
+//   ADC2 -> GPIO11..GPIO20  (dead while WiFi is on: never put AO there)
+// The module's AO wire is currently wired to GPIO5 / ADC1_CH4, so that is what
+// the firmware expects. Also avoid GPIO33..GPIO37 on this 8 MB PSRAM module:
+// the octal PSRAM bus occupies them, so they are NOT free GPIOs even though the
+// chip has them. Feed the module from 3.3 V only: its AO output must never
+// exceed 3.3 V. -1 = not wired (feature disabled).
 #ifndef LIGHT_SENSOR_PIN
-#define LIGHT_SENSOR_PIN 35
+#define LIGHT_SENSOR_PIN 5
 #endif
 #ifndef LIGHT_SENSOR_DARK_RAW
 #define LIGHT_SENSOR_DARK_RAW 3600  // raw ADC value in a dark room (calibration)
@@ -105,12 +119,40 @@
 #define CLOCK_WIFI_RESTACK_AFTER 10
 #endif
 
+// ---- Battery / peak-current shaping --------------------------------------
+// On battery the panel/SPI init pulse and the radio power-up burst overlapped,
+// and the resulting supply sag tripped the hardware brownout detector, leaving
+// the unit flickering between "离线时间" and a white panel. These knobs lower the
+// *peak* current instead of masking the symptom: the BOD stays enabled.
+//
+// 11 dBm keeps an indoor link comfortably while cutting the PA peak a lot.
+// getTxPower() reports this in 0.25 dBm units, so 44 means 11 dBm (the default
+// ESP32 setting is 78 = 19.5 dBm).
+#ifndef CLOCK_WIFI_TX_POWER
+#define CLOCK_WIFI_TX_POWER WIFI_POWER_11dBm
+#endif
+// Let the supply capacitors recover from the first frame + peripheral init
+// before the radio is powered up.
+#ifndef CLOCK_WIFI_BOOT_DELAY_MS
+#define CLOCK_WIFI_BOOT_DELAY_MS 150
+#endif
+// Auto-start BLE provisioning only after this long without a connection. With
+// known credentials the wait is longer, so the Wi-Fi association burst and the
+// BLE radio start-up peak never stack up; without credentials it keeps the
+// original 8 s so a fresh board is still easy to provision.
+#ifndef CLOCK_BLE_PROV_DELAY_NO_CRED_MS
+#define CLOCK_BLE_PROV_DELAY_NO_CRED_MS 8000UL
+#endif
+#ifndef CLOCK_BLE_PROV_DELAY_WITH_CRED_MS
+#define CLOCK_BLE_PROV_DELAY_WITH_CRED_MS 30000UL
+#endif
+
 // Protocol version reported via GET|VER. Bump whenever the BLE command format
 // changes so the Android app can warn about a mismatch. v2 stays valid because
 // every field added since (h24, face, screen-off, light sensor) is optional and
 // trailing — old clients simply ignore them.
 #define CLOCK_PROTOCOL_VERSION 2
-#define CLOCK_FIRMWARE_VERSION "2026.9.18"
+#define CLOCK_FIRMWARE_VERSION "2026.9.18d"
 
 extern const char *PROV_SERVICE_NAME;
 extern const char *BLE_PROV_SERVICE_UUID;
@@ -202,6 +244,10 @@ extern WebModeState webMode;
 extern bool timeConfigured;
 extern bool provisioningStarted;
 extern bool pendingBleCredentials;
+// True while a usable Wi-Fi network is already known (NVS savedSsid or the
+// compiled-in WIFI_SSID preset). Drives how long appLoop() waits before it
+// auto-starts BLE provisioning.
+extern bool wifiCredentialsKnown;
 extern bool provisioningWifiAttemptActive;
 extern unsigned long provisioningWifiAttemptStartedAt;
 extern BLECharacteristic *provisioningWifiCharacteristic;
@@ -251,6 +297,7 @@ void drawSettingsPage(bool force);
 void drawSettingsInfoRows(bool force);
 void drawButton(const TouchButton &button);
 void drawClock(bool force);
+void drawClockPlaceholder(const char *text);
 void drawStatus(const char *status);
 void drawTextUTF8(int16_t x, int16_t y, uint16_t color, const char *text);
 void drawTitleUTF8(int16_t x, int16_t y, uint16_t color, const char *text);
@@ -263,6 +310,9 @@ bool isTimeSynced();
 void startTimeSync();
 void startProvisioning();
 void processPendingBleCredentials();
+// Low-current radio profile (TX power + modem sleep). Call right after
+// WiFi.mode(WIFI_STA) and before WiFi.begin(), never before the driver starts.
+void applyWifiRadioProfile();
 void notifyProvisionStatus(const char *status);
 void handleWifiEvent(arduino_event_t *event);
 void handleTouch();
@@ -363,6 +413,7 @@ void sensorsSetup();
 void sensorsLoop();
 bool envSensorConfigured();
 const char *envSensorLine();    // "24° 56%" or "--"
+const char *envSensorDiagLine();// "读取 3/12 成功" or "未启用"
 bool lightSensorConfigured();
 int lightSensorPercent();       // 0..100, -1 when unavailable
 int lightSensorRaw();           // raw ADC value (for calibrating the macros)
@@ -374,6 +425,13 @@ bool restoreTimeSnapshot();
 void applyManualTime(struct tm &draft);
 void markTimeSynced();
 void recordBootInfo();
+// --- Chip / pin sanity (FeatureServices.cpp) ---
+// A "sensor shows nothing" report means very little when the pin it sits on
+// cannot work on this chip at all. These let the firmware say that out loud.
+const char *boardChipModel();                        // "ESP32-C5", "ESP32", ...
+const char *digitalPinProblem(uint8_t pin);          // nullptr = usable, else reason
+int adcChannelOf(uint8_t pin);                       // >=0 channel, -1 no ADC here, -2 unknown chip
+void boardInfoPrint();                               // boot banner: chip + flash + pins
 void updateTimePersistence();
 void updateScreenOff();
 void wakeScreen();

@@ -465,6 +465,213 @@ void updateTimePersistence() {
 }
 
 // =========================================================================== //
+// Chip / pin sanity
+//
+// "The sensor shows no data" is a cheap observation but an expensive one to act
+// on: a wrong pin number, a pin the chip does not route to the GPIO matrix, a
+// missing pull-up and a dead part all look identical on the wire — while the
+// fixes are completely different. These tables let the firmware eliminate the
+// cheapest cause first ("this chip cannot use that pin at all") before anybody
+// starts swapping wires or changing resistors.
+//
+// Only chips this project actually ships on are enumerated. An unrecognised
+// chip reports "cannot judge" rather than being guessed at, because a wrong
+// "pin is unusable" verdict is worse than no verdict.
+// =========================================================================== //
+
+const char *boardChipModel() {
+  static char model[24];
+  if (model[0] == '\0') {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 2
+    strncpy(model, ESP.getChipModel(), sizeof(model) - 1);
+#else
+    // getChipModel() only appeared in core 2.x. An older core still gets a
+    // usable banner instead of a build error.
+    strncpy(model, "ESP32", sizeof(model) - 1);
+#endif
+    model[sizeof(model) - 1] = '\0';
+  }
+  return model;
+}
+
+// Model name reduced to uppercase letters and digits: "ESP32-C5" -> "ESP32C5".
+// The core has spelled the part differently across versions, and a pin table
+// keyed on one exact spelling would quietly stop matching instead of failing
+// loudly — the worst possible outcome for a safety check.
+static const char *chipModelKey() {
+  static char key[24];
+  if (key[0] == '\0') {
+    size_t n = 0;
+    for (const char *p = boardChipModel(); *p != '\0' && n < sizeof(key) - 1; ++p) {
+      char c = *p;
+      if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+      if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) key[n++] = c;
+    }
+    key[n] = '\0';
+  }
+  return key;
+}
+
+static bool chipIs(const char *suffix) {  // suffix is short: "C5", "S3", ...
+  const char *key = chipModelKey();
+  size_t suffixLen = strlen(suffix);
+  size_t keyLen = strlen(key);
+  if (keyLen < suffixLen) return false;
+  return strcmp(key + (keyLen - suffixLen), suffix) == 0;
+}
+
+// Short variant tag for the parts that get their own pin table, nullptr when
+// the part is not one of them (which includes the classic ESP32).
+static const char *chipVariant() {
+  static const char *const variants[] = {"C5", "C6", "C3", "C2", "S3", "S2", "H2", "P4"};
+  for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); ++i) {
+    if (chipIs(variants[i])) return variants[i];
+  }
+  return nullptr;
+}
+
+// Classic ESP32. Checked as "starts with ESP32 and is not a known variant" so
+// that a core that reports e.g. "ESP32-D0WD-V3" still lands here.
+static bool chipIsClassicEsp32() {
+  return chipVariant() == nullptr && strncmp(chipModelKey(), "ESP32", 5) == 0;
+}
+
+// nullptr = the pin is usable as a plain digital GPIO; otherwise a reason.
+const char *digitalPinProblem(uint8_t pin) {
+  const char *variant = chipVariant();
+
+  if (variant != nullptr && strcmp(variant, "C5") == 0) {
+    // C5 spends GPIO16..22 on the SPI0/1 flash + PSRAM bus and tops out at 28.
+    if (pin >= 16 && pin <= 22) return "C5 的 GPIO16-22 被 SPI Flash 占用";
+    if (pin > 28) return "C5 没有这个 GPIO (最大 28)";
+    return nullptr;
+  }
+  if (variant != nullptr && strcmp(variant, "C6") == 0) {
+    if (pin >= 24 && pin <= 30) return "C6 的 GPIO24-30 被 SPI Flash 占用";
+    if (pin > 30) return "C6 没有这个 GPIO (最大 30)";
+    return nullptr;
+  }
+  if (variant != nullptr && strcmp(variant, "C3") == 0) {
+    if (pin >= 11 && pin <= 17) return "C3 的 GPIO11-17 被 SPI Flash 占用";
+    if (pin > 21) return "C3 没有这个 GPIO (最大 21)";
+    return nullptr;
+  }
+  if (variant != nullptr && (strcmp(variant, "S3") == 0 || strcmp(variant, "S2") == 0)) {
+    if (pin >= 26 && pin <= 32) return "S2/S3 的 GPIO26-32 被 SPI Flash/PSRAM 占用";
+    return nullptr;
+  }
+  if (variant != nullptr && strcmp(variant, "C2") == 0) {
+    if (pin > 20) return "C2 没有这个 GPIO (最大 20)";
+    return nullptr;
+  }
+  if (variant == nullptr && chipIsClassicEsp32()) {
+    if (pin >= 6 && pin <= 11) return "ESP32 的 GPIO6-11 被 SPI Flash 占用";
+    if (pin >= 34 && pin <= 39) return "ESP32 的 GPIO34-39 只能输入，做不了单总线输出";
+    if (pin > 39) return "ESP32 没有这个 GPIO (最大 39)";
+    return nullptr;
+  }
+  return nullptr;  // chip not in the table: do not guess
+}
+
+// >= 0 : ADC1 channel number
+//  -1  : the chip is known and this pin has no ADC channel
+//  -2  : the chip is not in the table, so nothing can be claimed
+// The distinction matters: a photoresistor on a pin without an ADC reads a
+// rock-steady 0, which is indistinguishable from "the room is pitch black".
+int adcChannelOf(uint8_t pin) {
+  const char *variant = chipVariant();
+
+  if (variant != nullptr && strcmp(variant, "C5") == 0) {
+    return (pin >= 1 && pin <= 6) ? (int)pin - 1 : -1;    // ADC1 = GPIO1..6
+  }
+  if (variant != nullptr && strcmp(variant, "C6") == 0) {
+    return (pin <= 6) ? (int)pin : -1;                    // ADC1 = GPIO0..6
+  }
+  if (variant != nullptr && (strcmp(variant, "C3") == 0 || strcmp(variant, "C2") == 0)) {
+    return (pin <= 4) ? (int)pin : -1;                    // ADC1 = GPIO0..4
+  }
+  if (variant != nullptr && (strcmp(variant, "S3") == 0 || strcmp(variant, "S2") == 0)) {
+    return (pin >= 1 && pin <= 10) ? (int)pin - 1 : -1;   // ADC1 = GPIO1..10
+  }
+  if (variant == nullptr && chipIsClassicEsp32()) {       // classic ADC1
+    switch (pin) {
+      case 36: return 0;
+      case 39: return 3;
+      case 32: return 4;
+      case 33: return 5;
+      case 34: return 6;
+      case 35: return 7;
+      default: return -1;
+    }
+  }
+  return -2;
+}
+
+// One screenful that answers "which chip am I on, and can the configured pins
+// even work here?" — printed before any sensor is probed.
+void boardInfoPrint() {
+  Serial.println();
+  Serial.println("--- chip ---");
+  Serial.print("model : ");
+  Serial.print(ESP.getChipModel());
+  Serial.print("  rev ");
+  Serial.print(ESP.getChipRevision());
+  Serial.print("  cores ");
+  Serial.print(ESP.getChipCores());
+  Serial.print("  @");
+  Serial.print(ESP.getCpuFreqMHz());
+  Serial.println(" MHz");
+  Serial.print("flash : ");
+  Serial.print((unsigned)(ESP.getFlashChipSize() / 1024));
+  Serial.print(" KB   sketch ");
+  Serial.print((unsigned)(ESP.getSketchSize() / 1024));
+  Serial.print(" KB   heap ");
+  Serial.println((unsigned)(ESP.getFreeHeap() / 1024));
+  Serial.print("idf   : ");
+  Serial.println(ESP.getSdkVersion());
+
+  Serial.print("pins  : ENV  ");
+#if ENV_SENSOR_TYPE == 11 || ENV_SENSOR_TYPE == 22
+  Serial.print("GPIO");
+  Serial.print(ENV_SENSOR_PIN);
+  {
+    const char *problem = digitalPinProblem(ENV_SENSOR_PIN);
+    if (problem != nullptr) {
+      Serial.print("  <== 不可用: ");
+      Serial.println(problem);
+      Serial.println("        改接一根空闲 GPIO，并把 ClockAppInternal.h 里的 ENV_SENSOR_PIN 一起改掉");
+    } else {
+      Serial.println("  (数字口，可用)");
+    }
+  }
+#else
+  Serial.println("未启用 (ENV_SENSOR_TYPE=0)");
+#endif
+
+  Serial.print("        LIGHT ");
+#if LIGHT_SENSOR_PIN >= 0
+  Serial.print("GPIO");
+  Serial.print(LIGHT_SENSOR_PIN);
+  {
+    int channel = adcChannelOf(LIGHT_SENSOR_PIN);
+    if (channel >= 0) {
+      Serial.print("  (ADC1_CH");
+      Serial.print(channel);
+      Serial.println("，可用)");
+    } else if (channel == -1) {
+      Serial.print("  <== 本芯片这个引脚没有 ADC，analogRead 只会恒为 0");
+      Serial.println();
+    } else {
+      Serial.println("  (芯片型号未收录，跳过检查)");
+    }
+  }
+#else
+  Serial.println("未启用 (LIGHT_SENSOR_PIN=-1)");
+#endif
+  Serial.println();
+}
+
+// =========================================================================== //
 // BLE command processing (CFG + SCHED writes)
 // =========================================================================== //
 
